@@ -211,6 +211,8 @@ export const historyRowResponse = z.object({
   assessorName: z.string().nullable(),
   assessorEmailMasked: z.string().nullable(),
   assessor: assessorResponse,
+  /** The customer chose "Submit anonymously": only platform staff see who answered. */
+  anonymous: z.boolean(),
   status: z.enum(ASSESSMENT_STATUSES),
   progress: progressResponse,
   startedAt: z.string(),

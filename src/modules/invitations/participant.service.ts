@@ -36,7 +36,7 @@ import {
   patchAssessmentRemarks,
   submitAssessment,
 } from './invitations.peers.js';
-import type { AnswersInput, OtpDto, ParticipantStatusDto, RemarksInput, SubmitDto, VerifyDto } from './invitations.schemas.js';
+import type { AnswersInput, OtpDto, ParticipantStatusDto, RemarksInput, SubmitDto, SubmitInput, VerifyDto } from './invitations.schemas.js';
 import { getByToken, requireCycle } from './invitations.service.js';
 import { otpIpLimiter } from './otp-limiter.js';
 
@@ -312,10 +312,10 @@ export async function participantReadiness(token: string, link: LinkSession): Pr
  * `assessment.submitted`; this module's listener turns the invitation
  * SUBMITTED and sends the thank-you inside that same transaction.
  */
-export async function participantSubmit(token: string, link: LinkSession): Promise<SubmitDto> {
+export async function participantSubmit(token: string, link: LinkSession, input: SubmitInput = {}): Promise<SubmitDto> {
   const { invitation, assessmentId } = await requireLinkedInvitation(token, link);
   if (invitation.state === 'SUBMITTED') throw new AppError('PRECONDITION_FAILED', 'This assessment has already been submitted');
-  const assessment = await submitAssessment(link, assessmentId);
+  const assessment = await submitAssessment(link, assessmentId, { anonymous: input.anonymous === true });
   const after = await InvitationModel.findById(invitation._id).lean<InvitationDoc>();
   return { state: after?.state ?? 'SUBMITTED', submittedAt: after?.submittedAt?.toISOString() ?? null, assessment };
 }

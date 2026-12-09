@@ -97,6 +97,10 @@ export const remarksBody = patchSectionRemarksBody;
 export type RemarksInput = z.infer<typeof remarksBody>;
 
 /** `POST …/submit`: the invitation after the submission plus the locked assessment. */
+/** `POST …/submit`: the customer may ask that operators and airports never see who answered. */
+export const submitBody = z.object({ anonymous: z.boolean().optional() }).strict();
+export type SubmitInput = z.infer<typeof submitBody>;
+
 export const submitResponse = z.object({
   state: z.enum(INVITATION_STATES),
   submittedAt: isoString.nullable(),

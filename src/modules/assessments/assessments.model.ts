@@ -82,6 +82,12 @@ export interface AssessmentDoc {
   startedAt: Date;
   lastSavedAt: Date | null;
   submittedAt: Date | null;
+  /**
+   * A customer who chose "Submit anonymously": operators and airports never see who
+   * answered, whatever `settings.revealAssessorIdentity` says; platform staff
+   * still do. Always false on a SELF assessment. Absent on older documents.
+   */
+  anonymous?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -129,6 +135,7 @@ const schema = new Schema<AssessmentDoc>(
     startedAt: { type: Date, required: true },
     lastSavedAt: { type: Date, default: null },
     submittedAt: { type: Date, default: null },
+    anonymous: { type: Boolean, default: false },
   },
   { timestamps: true, collection: 'assessments' },
 );

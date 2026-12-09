@@ -377,19 +377,22 @@ describe('readiness and submit', () => {
   it('submits once complete: SUBMITTED + submittedAt, the event with kind / surveyType / invitationId, the audit row; then everything is read-only', async () => {
     expect((await readiness(id)).complete).toBe(true);
     const link = { audience: 'participant' as const, subject: 'inv', claims: { asg: id, aco: acoA() }, expiresAt: new Date(Date.now() + 60_000) };
-    const result = await submit(link, id);
+    const result = await submit(link, id, { anonymous: true });
     expect(result.status).toBe('SUBMITTED');
     expect(result.submittedAt).toBeTruthy();
     expect(result.progress).toEqual({ answered: 4, total: 4, pct: 100 });
 
     const doc = await AssessmentModel.findById(id).lean();
+    expect(doc!.anonymous).toBe(true);
     expect(submitted).toEqual([
       { assessmentId: id, cycleId: cycle.id, acoId: acoA(), kind: 'CUSTOMER', surveyType: 'DOMESTIC', invitationId: idString(doc!.invitationId!) },
     ]);
     const audit = await AuditModel.findOne({ action: 'assessment.submitted', entityId: id }).lean();
     expect(audit).toMatchObject({ entity: 'assessment', actorUserId: null });
     expect(idString(audit!.orgId!)).toBe(acoA());
-    expect(audit!.after).toMatchObject({ kind: 'CUSTOMER', surveyType: 'DOMESTIC', answeredCount: 4, questionCount: 4 });
+    expect(audit!.after).toMatchObject({ kind: 'CUSTOMER', surveyType: 'DOMESTIC', answeredCount: 4, questionCount: 4, anonymous: true });
+    // The later history checks expect a named customer.
+    await AssessmentModel.updateOne({ _id: toId(id) }, { $set: { anonymous: false } });
 
     await expect(submit(link, id)).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
     await expect(patchAnswers(id, [{ questionId: domestic.q['Q.OPT']!, rating: 1 }])).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
@@ -678,6 +681,21 @@ describe('history, masking, tenancy and export', () => {
       });
     } finally {
       await superAdmin.patch('/api/v1/settings').send({ revealAssessorIdentity: false });
+    }
+  });
+
+  it('an anonymous customer stays unnamed to the operator even when the setting reveals identities; platform staff still see who answered', async () => {
+    await AssessmentModel.updateOne({ _id: toId(submittedB) }, { $set: { anonymous: true } });
+    expect((await superAdmin.patch('/api/v1/settings').send({ revealAssessorIdentity: true })).status).toBe(200);
+    try {
+      const hidden = await adminB.get(`/api/v1/assessments/${submittedB}`);
+      expect(hidden.body.data).toMatchObject({ anonymous: true, assessorName: null, assessorEmailMasked: null, customerId: null, assessor: { name: null, email: null, revealed: false } });
+      expect(JSON.stringify((await adminB.get('/api/v1/assessments')).body)).not.toMatch(/Dev Patel|bombayfreight/);
+      const platform = await superAdmin.get(`/api/v1/assessments/${submittedB}`);
+      expect(platform.body.data).toMatchObject({ anonymous: true, assessorName: 'Dev Patel', customerId: customerB, assessor: { revealed: true } });
+    } finally {
+      await superAdmin.patch('/api/v1/settings').send({ revealAssessorIdentity: false });
+      await AssessmentModel.updateOne({ _id: toId(submittedB) }, { $set: { anonymous: false } });
     }
   });
 

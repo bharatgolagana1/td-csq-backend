@@ -323,7 +323,12 @@ function assertActorMayAccess(actor: RequestContext | LinkSession, doc: Assessme
  * react; a failing listener rolls the submit back); audits
  * `assessment.submitted`.
  */
-export async function submit(actor: RequestContext | LinkSession, assessmentId: string): Promise<AssessmentDto> {
+export interface SubmitOptions {
+  /** A customer's "Submit anonymously" (ignored on a SELF assessment). */
+  anonymous?: boolean | undefined;
+}
+
+export async function submit(actor: RequestContext | LinkSession, assessmentId: string, options: SubmitOptions = {}): Promise<AssessmentDto> {
   const doc = await requireAssessment(assessmentId);
   assertActorMayAccess(actor, doc);
   if (doc.status === 'SUBMITTED') throw new AppError('PRECONDITION_FAILED', 'Assessment already submitted');
@@ -341,7 +346,7 @@ export async function submit(actor: RequestContext | LinkSession, assessmentId: 
   const updated = await withTransaction(async (session) => {
     const submitted = await AssessmentModel.findOneAndUpdate(
       { _id: doc._id, status: 'DRAFT' },
-      { $set: { status: 'SUBMITTED', submittedAt: now, answeredCount: ready.answered, questionCount: ready.total } },
+      { $set: { status: 'SUBMITTED', submittedAt: now, answeredCount: ready.answered, questionCount: ready.total, anonymous: doc.kind === 'CUSTOMER' && options.anonymous === true } },
       { new: true, session },
     ).lean<AssessmentDoc | null>();
     if (!submitted) throw new AppError('PRECONDITION_FAILED', 'Assessment already submitted');
@@ -372,6 +377,7 @@ export async function submit(actor: RequestContext | LinkSession, assessmentId: 
       answeredCount: ready.answered,
       questionCount: ready.total,
       submittedAt: now.toISOString(),
+      anonymous: updated.anonymous === true,
     },
     orgId: idString(doc.acoId),
   });
@@ -555,7 +561,7 @@ function ownScores(doc: AssessmentDoc): OwnScores {
   return { ...NO_SCORES, importScore: ownScoreByDirection(doc.answers, 'IMPORT'), exportScore: ownScoreByDirection(doc.answers, 'EXPORT') };
 }
 
-/** History rows; a customer's identity per `revealsIdentity`, its scores only with `assessments.scores` (a self-assessment shows both), and only once SUBMITTED. */
+/** History rows; a customer's identity per `revealsIdentity` (never to an operator or airport when it answered anonymously), its scores only with `assessments.scores` (a self-assessment shows both), and only once SUBMITTED. */
 async function toHistoryRows(ctx: RequestContext, docs: readonly AssessmentDoc[]): Promise<HistoryRowDto[]> {
   const reveal = revealsIdentity(ctx, await getSettingsDoc());
   const customerScores = ctx.tasks.has('assessments.scores');
@@ -569,7 +575,8 @@ async function toHistoryRows(ctx: RequestContext, docs: readonly AssessmentDoc[]
     const acoId = idString(doc.acoId);
     const operator = operators.get(acoId);
     const identity = identities[index] ?? { name: null, email: null };
-    const revealed = doc.kind === 'SELF' || reveal;
+    // An anonymous customer is named to platform staff only, whatever the reveal setting.
+    const revealed = doc.kind === 'SELF' || (reveal && (doc.anonymous !== true || ctx.scope.kind === 'PLATFORM'));
     const assessor = assessorView(identity, revealed);
     return {
       id,
@@ -583,6 +590,7 @@ async function toHistoryRows(ctx: RequestContext, docs: readonly AssessmentDoc[]
       assessorName: assessor.name,
       assessorEmailMasked: revealed && identity.email !== null ? maskEmail(identity.email) : null,
       assessor,
+      anonymous: doc.anonymous === true,
       status: doc.status,
       progress: progressOf(doc.answeredCount, doc.questionCount),
       startedAt: doc.startedAt.toISOString(),
