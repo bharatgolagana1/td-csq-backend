@@ -473,9 +473,10 @@ export async function getSelfTypes(ctx: RequestContext): Promise<SelfTypesDto> {
  */
 export async function getSelfOverview(ctx: RequestContext, surveyType: SurveyType): Promise<SelfOverviewDto> {
   const { acoId } = await requireSelfOperator(ctx, surveyType);
-  const [open, latest] = await Promise.all([findOpenSelf(acoId, surveyType), latestSubmittedSelf(acoId, surveyType)]);
+  const [open, latest, answerMode] = await Promise.all([findOpenSelf(acoId, surveyType), latestSubmittedSelf(acoId, surveyType), latestAnswerMode(acoId, surveyType)]);
   return {
     surveyType,
+    answerMode,
     draft: open ? selfAssessmentView(open, await selfForm(open.surveyId)) : null,
     lastSubmitted: latest?.submittedAt ? { id: idString(latest._id), submittedAt: latest.submittedAt.toISOString(), answerMode: answerModeOf(latest) } : null,
   };

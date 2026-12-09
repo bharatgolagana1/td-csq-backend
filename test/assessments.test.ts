@@ -453,7 +453,7 @@ describe('self assessment', () => {
     try {
       const before = await userA.get(path);
       expect(before.status).toBe(200);
-      expect(before.body.data).toEqual({ surveyType: 'DOMESTIC', draft: null, lastSubmitted: null });
+      expect(before.body.data).toEqual({ surveyType: 'DOMESTIC', answerMode: 'SINGLE', draft: null, lastSubmitted: null });
       expect(await AssessmentModel.countDocuments({ kind: 'SELF', acoId: userA.org._id })).toBe(0);
 
       const res = await userA.post(path);

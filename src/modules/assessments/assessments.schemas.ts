@@ -194,6 +194,8 @@ export type SelfTypesDto = z.infer<typeof selfTypesResponse>;
 /** `GET /assessments/self/:surveyType`: the draft in progress, if any, and the latest submitted self-assessment. */
 export const selfOverviewResponse = z.object({
   surveyType: z.enum(SURVEY_TYPES),
+  /** The answer mode a new one would take (the operator's latest cycle's): a cycle only uses a self-assessment answered its way. */
+  answerMode: z.enum(ANSWER_MODES),
   draft: selfAssessmentResponse.nullable(),
   /** Each cycle uses the latest submitted before its assessment window closes, in the cycle's answer mode. */
   lastSubmitted: z.object({ id: z.string(), submittedAt: z.string(), answerMode: z.enum(ANSWER_MODES) }).nullable(),
