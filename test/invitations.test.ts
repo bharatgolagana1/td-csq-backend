@@ -221,13 +221,19 @@ describe('activateCycle', () => {
       expect(mails[0]!.status).toBe('SENT');
       expect(mails[0]!.body).toContain('http://localhost:5173/assess/');
       expect(mails[0]!.body).toContain('INV-A Cargo');
-      // The subject names the survey: a customer in both gets two invitations that tell apart.
-      expect(mails[0]!.subject).toBe(`Cycle INV-BOTH · ${doc.surveyType === 'DOMESTIC' ? 'Domestic' : 'International'} survey: please rate INV-A Cargo`);
+      // The subject names the surveys: a customer in both gets one e-mail, one link, for both.
+      const both = idString(doc.customerId) === cBoth;
+      expect(mails[0]!.subject).toBe(`Cycle INV-BOTH · ${both ? 'Domestic and International surveys' : 'Domestic survey'}: please rate INV-A Cargo`);
+      if (both) expect(mails[0]!.body).toContain('The link below opens both surveys');
       const token = await tokenFromMail(idString(doc._id));
       expect(hashToken(token)).toBe(doc.tokenHash);
       const audit = await AuditModel.findOne({ action: 'invitation.sent', entityId: idString(doc._id) }).lean();
       expect(audit?.after).toMatchObject({ state: 'SENT' });
     }
+    // Two e-mails for three invitations: the customer in both surveys shares one link.
+    expect(await NotificationModel.countDocuments({ template: 'assessment-invitation' })).toBe(2);
+    const [bothDomestic, bothInternational] = await invitationsOf(acoA, { customerId: cBoth });
+    expect(bothDomestic!.tokenHash).toBe(bothInternational!.tokenHash);
     expect((await participantStats(acoA)).invited).toBe(3);
     expect((await invitationsOf(acoB, { state: 'PENDING' })).length).toBe(1);
     // Sent ones are no longer ready to send; B's waits for its participant's lock.
@@ -236,13 +242,14 @@ describe('activateCycle', () => {
 
   it('is idempotent: a second run sends nothing and the safety net picks up a participant locked later', async () => {
     expect(await activateCycle(cycleId)).toEqual({ sent: 0, skipped: 1 });
-    expect(await NotificationModel.countDocuments({ template: 'assessment-invitation' })).toBe(3);
+    expect(await NotificationModel.countDocuments({ template: 'assessment-invitation' })).toBe(2);
 
     await lockParticipant(acoB);
     expect(await activateOpenCycles(new Date())).toEqual({ sent: 1, skipped: 0 });
-    expect(await NotificationModel.countDocuments({ template: 'assessment-invitation' })).toBe(4);
+    expect(await NotificationModel.countDocuments({ template: 'assessment-invitation' })).toBe(3);
     expect((await participantStats(acoB)).invited).toBe(1);
-    expect(await JobModel.countDocuments({ type: 'invitation.send', status: 'DONE' })).toBe(4);
+    // One send job per link.
+    expect(await JobModel.countDocuments({ type: 'invitation.send', status: 'DONE' })).toBe(3);
   });
 });
 
@@ -306,9 +313,11 @@ describe('POST /public/assess/:token/otp and /verify', () => {
     expect(otp).toMatch(/^\d{6}$/);
     const mail = (await mailsFor(idString(invitation._id), 'assessment-otp'))[0]!;
     expect(mail.to).toBe('meera@bothways.test');
-    expect(mail.subject).toBe(`${otp} is your Air Cargo Forum India CSQ code · Domestic survey`);
+    // One code opens both surveys of the link.
+    expect(mail.subject).toBe(`${otp} is your Air Cargo Forum India CSQ code · Domestic and International surveys`);
     const doc = await InvitationModel.findById(invitation._id).lean();
     expect(doc?.otp.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect((await invitationsOf(acoA, { customerId: cBoth, surveyType: 'INTERNATIONAL' }))[0]?.otp.hash).toBe(doc?.otp.hash);
     expect(doc?.otp.hash).not.toContain(otp);
     expect(doc?.otp.attempts).toBe(0);
     expect(doc?.otp.sentAts).toHaveLength(1);
@@ -386,11 +395,21 @@ describe('POST /public/assess/:token/otp and /verify', () => {
     const assessment = await AssessmentModel.findById(doc!.assessmentId).lean();
     expect(assessment).toMatchObject({ kind: 'CUSTOMER', status: 'DRAFT', surveyType: 'DOMESTIC', customerType: 'FF' });
     expect(idString(assessment!.invitationId!)).toBe(idString(invitation._id));
-    expect((await participantStats(acoA)).started).toBe(1);
+    // The same code verified the customer's International survey too: both have begun.
+    const international = (await invitationsOf(acoA, { customerId: cBoth, surveyType: 'INTERNATIONAL' }))[0]!;
+    expect(international).toMatchObject({ state: 'VERIFIED' });
+    expect(international.assessmentId).not.toBeNull();
+    expect((await participantStats(acoA)).started).toBe(2);
 
     const session = await invitationsConfig().links.verify(sessionToken, 'participant');
     expect(session.subject).toBe(idString(invitation._id));
-    expect(session.claims).toMatchObject({ inv: idString(invitation._id), asg: res.body.data.assessmentId, aco: acoA });
+    expect(session.claims).toMatchObject({
+      inv: idString(invitation._id),
+      asg: res.body.data.assessmentId,
+      invs: [idString(invitation._id), idString(international._id)],
+      asgs: [res.body.data.assessmentId, idString(international.assessmentId!)],
+      aco: acoA,
+    });
   });
 
   it('a consumed code cannot be used again; re-verifying later keeps the same assessment and does not count started twice', async () => {
@@ -401,17 +420,18 @@ describe('POST /public/assess/:token/otp and /verify', () => {
     await requestOtp(token, { now: new Date(last.getTime() + 11 * MINUTE) });
     const again = await verifyOtp(token, await otpFromMail(idString(invitation._id)));
     expect(again.assessmentId).toBe(idString((await InvitationModel.findById(invitation._id).lean())!.assessmentId!));
-    expect((await participantStats(acoA)).started).toBe(1);
+    expect((await participantStats(acoA)).started).toBe(2);
     expect(await AssessmentModel.countDocuments({ invitationId: invitation._id })).toBe(1);
   });
 
   describe('with the link session', () => {
     /** The form's sections (categories), in form order. */
     let sections: string[] = [];
+    // The link opens both of the customer's surveys; these checks are about the Domestic one.
     const withSession = (path: string) => ({
-      get: () => t.anon.get(`${PUBLIC}/${token}${path}`).set(LINK_HEADER, sessionToken),
-      patch: () => t.anon.patch(`${PUBLIC}/${token}${path}`).set(LINK_HEADER, sessionToken),
-      post: () => t.anon.post(`${PUBLIC}/${token}${path}`).set(LINK_HEADER, sessionToken),
+      get: () => t.anon.get(`${PUBLIC}/${token}${path}?surveyType=DOMESTIC`).set(LINK_HEADER, sessionToken),
+      patch: () => t.anon.patch(`${PUBLIC}/${token}${path}?surveyType=DOMESTIC`).set(LINK_HEADER, sessionToken),
+      post: () => t.anon.post(`${PUBLIC}/${token}${path}?surveyType=DOMESTIC`).set(LINK_HEADER, sessionToken),
     });
 
     it('requires a valid participant session', async () => {
@@ -522,22 +542,35 @@ describe('POST /public/assess/:token/otp and /verify', () => {
       const after = await withSession('/draft').get();
       expect(after.body.data.status).toBe('SUBMITTED');
       expect(after.body.data.sectionRemarks).toHaveLength(2);
+      // The link still opens the International survey, now first in line.
       const status = await t.anon.get(`${PUBLIC}/${token}`);
-      expect(status.body.data.state).toBe('SUBMITTED');
-      expect(status.body.data.submittedAt).toBeTruthy();
-      expectError(await t.anon.post(`${PUBLIC}/${token}/otp`), 412, 'PRECONDITION_FAILED');
+      expect(status.body.data).toMatchObject({
+        state: 'VERIFIED',
+        surveyType: 'INTERNATIONAL',
+        surveys: [
+          { surveyType: 'DOMESTIC', state: 'SUBMITTED', submittedAt: res.body.data.submittedAt },
+          { surveyType: 'INTERNATIONAL', state: 'VERIFIED', submittedAt: null },
+        ],
+      });
+      const intl = await t.anon.get(`${PUBLIC}/${token}/form?surveyType=INTERNATIONAL`).set(LINK_HEADER, sessionToken);
+      expect(intl.status, JSON.stringify(intl.body)).toBe(200);
+      expect(intl.body.data.survey).toMatchObject({ code: 'INTERNATIONAL' });
+      // Without a survey named, the link's first open one.
+      expect((await t.anon.get(`${PUBLIC}/${token}/form`).set(LINK_HEADER, sessionToken)).body.data.survey).toMatchObject({ code: 'INTERNATIONAL' });
+      expectError(await t.anon.get(`${PUBLIC}/${token}/form?surveyType=BOTH`).set(LINK_HEADER, sessionToken), 400, 'VALIDATION');
     });
   });
 });
 
 describe('countInvitationFunnel', () => {
   it('splits the participant’s counters by survey type: the types add up to cycle_participants.stats', async () => {
-    // Operator A: Domestic for both customers (one verified and submitted), International for the BOTH customer; all three sent.
+    // Operator A: Domestic for both customers (one verified and submitted), International for the BOTH customer
+    // (verified with the same code, not submitted); all three sent.
     const domestic = await countInvitationFunnel(cycleId, { acoId: acoA, surveyType: 'DOMESTIC' });
     const international = await countInvitationFunnel(cycleId, { acoId: acoA, surveyType: 'INTERNATIONAL' });
     expect(domestic).toEqual({ readyToSend: 0, invited: 2, started: 1, completed: 1 });
-    expect(international).toEqual({ readyToSend: 0, invited: 1, started: 0, completed: 0 });
-    expect(await participantStats(acoA)).toEqual({ invited: 3, started: 1, completed: 1 });
+    expect(international).toEqual({ readyToSend: 0, invited: 1, started: 1, completed: 0 });
+    expect(await participantStats(acoA)).toEqual({ invited: 3, started: 2, completed: 1 });
     expect(await countInvitationFunnel(cycleId, { surveyType: 'DOMESTIC' })).toEqual({ readyToSend: 0, invited: 3, started: 1, completed: 1 });
     expect(await countInvitationFunnel(idString(newId()))).toEqual({ readyToSend: 0, invited: 0, started: 0, completed: 0 });
   });
@@ -610,7 +643,7 @@ describe('signed-in: GET /invitations, resend, revoke', () => {
     }
   });
 
-  it('revokes: the link reports REVOKED, codes are refused, it is audited; cross-tenant is 404; terminal states are 412', async () => {
+  it('revokes: the survey leaves the link, codes are refused, it is audited; cross-tenant is 404; terminal states are 412', async () => {
     const invitation = (await invitationsOf(acoA, { customerId: cBoth, surveyType: 'INTERNATIONAL' }))[0]!;
     const token = await tokenFromMail(idString(invitation._id));
     expectError(await adminB.post(`/api/v1/invitations/${idString(invitation._id)}/revoke`), 404, 'NOT_FOUND');
@@ -619,9 +652,11 @@ describe('signed-in: GET /invitations, resend, revoke', () => {
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.data.state).toBe('REVOKED');
     expect(res.body.data.revokedAt).toBeTruthy();
-    expect((await t.anon.get(`${PUBLIC}/${token}`)).body.data.state).toBe('REVOKED');
-    expectError(await t.anon.post(`${PUBLIC}/${token}/otp`), 410, 'LINK_EXPIRED');
-    expectError(await t.anon.post(`${PUBLIC}/${token}/verify`).send({ otp: '123456' }), 410, 'LINK_EXPIRED');
+    // The link now opens only the customer's Domestic survey, already submitted.
+    expect((await t.anon.get(`${PUBLIC}/${token}`)).body.data).toMatchObject({ state: 'SUBMITTED', surveys: [{ surveyType: 'DOMESTIC', state: 'SUBMITTED' }] });
+    expect((await t.anon.get(`${PUBLIC}/${token}`)).body.data.surveys).toHaveLength(1);
+    expectError(await t.anon.post(`${PUBLIC}/${token}/otp`), 412, 'PRECONDITION_FAILED');
+    expectError(await t.anon.post(`${PUBLIC}/${token}/verify`).send({ otp: '123456' }), 412, 'PRECONDITION_FAILED');
     const audit = await AuditModel.findOne({ action: 'invitation.revoked', entityId: idString(invitation._id) }).lean();
     expect(audit?.actorEmail).toBe(adminA.user.email);
 

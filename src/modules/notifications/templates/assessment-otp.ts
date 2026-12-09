@@ -1,10 +1,11 @@
 import { escapeHtml, layout, paragraphs } from './html.js';
+import { surveyPhrase } from './survey.js';
 import type { Template } from './types.js';
 
 export interface AssessmentOtpVars {
   contactName: string;
   operatorName: string;
-  /** "Domestic" or "International": the code opens that survey's link only. */
+  /** "Domestic", "International", or "Domestic and International": the code opens every survey of the link. */
   surveyType: string;
   otp: string;
   expiresInMinutes: number;
@@ -13,7 +14,7 @@ export interface AssessmentOtpVars {
 /** REQUIREMENTS §16: OTP / passwordless access to the assessment link. */
 export const assessmentOtp: Template<AssessmentOtpVars> = {
   render(vars, common) {
-    const subject = `${vars.otp} is your ${common.brandName} CSQ code · ${vars.surveyType} survey`;
+    const subject = `${vars.otp} is your ${common.brandName} CSQ code · ${surveyPhrase(vars.surveyType)}`;
     const lines = [
       `Dear ${vars.contactName},`,
       `Use this code to open your assessment of the ${vars.surveyType.toLowerCase()} cargo services of ${vars.operatorName}. It is valid for ${vars.expiresInMinutes} minutes.`,

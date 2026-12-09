@@ -11,9 +11,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { clearEventHandlers } from '../src/core/events.js';
 import { idString, newId, toId } from '../src/core/ids.js';
 import type { AnswerInput } from '../src/modules/assessments/assessments.form.js';
-import { migrateSharedComments } from '../src/modules/assessments/assessments.migration.js';
+import { migrateSelfAssessmentIndex, migrateSharedComments } from '../src/modules/assessments/assessments.migration.js';
 import { AssessmentModel } from '../src/modules/assessments/assessments.model.js';
-import { getAssessment, getDraft, getOrCreateForInvitation, getOrCreateSelf, patchAnswers, patchSectionRemarks, readiness, submit } from '../src/modules/assessments/assessments.service.js';
+import { getAssessment, getDraft, getOrCreateForInvitation, patchAnswers, patchSectionRemarks, readiness, startSelf, submit } from '../src/modules/assessments/assessments.service.js';
 import { CycleModel } from '../src/modules/cycles/cycles.model.js';
 import type { OrganisationDoc } from '../src/modules/organisations/organisations.model.js';
 import { AirportScoreModel } from '../src/modules/scoring/airport-scores.model.js';
@@ -143,23 +143,24 @@ describe('assessments of an IMPORT_EXPORT cycle', () => {
     await submitCustomer(split, acoB, customerB, [answers(3, 'IMPORT'), answers(4, 'EXPORT')]);
   });
 
-  it('a SINGLE assessment refuses a direction; the self-assessment inherits the mode too', async () => {
+  it('a SINGLE assessment refuses a direction; a new self-assessment takes the mode of the operator’s latest cycle', async () => {
     const singleDraft = await getOrCreateForInvitation(invitation(single, acoA, customerA));
     expect(singleDraft.answerMode).toBe('SINGLE');
     await expect(patchAnswers(singleDraft.id, answers(4, 'IMPORT'))).rejects.toMatchObject({
       details: { issues: expect.arrayContaining([{ path: 'answers.0.direction', message: 'Direction is not allowed for a single-answer assessment' }]) },
     });
 
-    const self = await getOrCreateSelf(ctxOf(adminA), split.id, 'DOMESTIC');
+    // IE-SPLIT (IMPORT_EXPORT) is the operator's latest cycle, after IE-SINGLE.
+    const self = (await startSelf(ctxOf(adminA), 'DOMESTIC')).assessment;
     // Five active questions on the self form, twice.
-    expect(self).toMatchObject({ kind: 'SELF', answerMode: 'IMPORT_EXPORT', progress: { answered: 0, total: 10 } });
+    expect(self).toMatchObject({ kind: 'SELF', cycleId: null, answerMode: 'IMPORT_EXPORT', progress: { answered: 0, total: 10 } });
     // Its sections still take one remark each, without a direction.
-    const remarks = `/api/v1/assessments/self/${split.id}/DOMESTIC/remarks`;
+    const remarks = '/api/v1/assessments/self/DOMESTIC/remarks';
     expectError(await adminA.patch(remarks).send({ sectionRemarks: [{ categoryId: survey.section['INFRA'], remark: 'Import side', direction: 'IMPORT' }] }), 400, 'VALIDATION');
     const saved = await adminA.patch(remarks).send({ sectionRemarks: [{ categoryId: survey.section['INFRA'], remark: 'New racks in the import shed' }] });
     expect(saved.status, JSON.stringify(saved.body)).toBe(200);
-    const opened = await adminA.get(`/api/v1/assessments/self/${split.id}/DOMESTIC`);
-    expect(opened.body.data.sectionRemarks).toEqual([{ categoryId: survey.section['INFRA'], remark: 'New racks in the import shed' }]);
+    const opened = await adminA.get('/api/v1/assessments/self/DOMESTIC');
+    expect(opened.body.data.draft.sectionRemarks).toEqual([{ categoryId: survey.section['INFRA'], remark: 'New racks in the import shed' }]);
     expect(await readiness(self.id)).toMatchObject({ total: 10, missingSectionRemarks: [survey.section['PROC']], complete: false });
   });
 
@@ -194,9 +195,18 @@ describe('assessments of an IMPORT_EXPORT cycle', () => {
 
   it('without assessments.scores the operator sees a customer row with no import or export score; its own self-assessment keeps both once submitted', async () => {
     const q = survey.q['Q.OPT'];
-    const saved = await adminA.patch(`/api/v1/assessments/self/${split.id}/DOMESTIC/answers`).send({ answers: [{ questionId: q, direction: 'IMPORT', rating: 4 }, { questionId: q, direction: 'EXPORT', rating: 3 }] });
+    const saved = await adminA.patch('/api/v1/assessments/self/DOMESTIC/answers').send({ answers: [{ questionId: q, direction: 'IMPORT', rating: 4 }, { questionId: q, direction: 'EXPORT', rating: 3 }] });
     expect(saved.status, JSON.stringify(saved.body)).toBe(200);
-    const rowsOf = async () => (await adminA.get(`/api/v1/assessments?cycleId=${split.id}`)).body.data as { id: string; kind: string; status: string; score: number | null; importScore: number | null; exportScore: number | null }[];
+    // The draft self-assessment belongs to no cycle; the cycle lists it once submitted (it then uses it).
+    const rowsOf = async () =>
+      [...(await adminA.get(`/api/v1/assessments?cycleId=${split.id}&kind=CUSTOMER`)).body.data, ...(await adminA.get('/api/v1/assessments?kind=SELF')).body.data] as {
+        id: string;
+        kind: string;
+        status: string;
+        score: number | null;
+        importScore: number | null;
+        exportScore: number | null;
+      }[];
 
     // ACO_ADMIN holds neither customer-assessment task by default.
     const rows = await rowsOf();
@@ -353,6 +363,17 @@ describe('report direction', () => {
   });
 });
 
+describe('migrateSelfAssessmentIndex (boot)', () => {
+  it('drops the one-self-assessment-per-cycle unique index whatever its name, keeps the one-draft-in-progress index; idempotent', async () => {
+    await AssessmentModel.collection.createIndex({ cycleId: 1, acoId: 1, surveyType: 1, kind: 1 }, { unique: true, partialFilterExpression: { kind: 'SELF' }, name: 'legacy_self_per_cycle' });
+    expect(await migrateSelfAssessmentIndex()).toEqual(['legacy_self_per_cycle']);
+    expect(await migrateSelfAssessmentIndex()).toEqual([]);
+    const names = (await AssessmentModel.collection.indexes()).map((index) => index.name);
+    expect(names).not.toContain('legacy_self_per_cycle');
+    expect(names).toContain('openSelfKey_1');
+  });
+});
+
 describe('migrateScoreDirections (boot)', () => {
   const LEGACY_SCORES = { cycleId: 1, acoId: 1, surveyType: 1, level: 1, refId: 1 };
   const LEGACY_AIRPORTS = { cycleId: 1, airportId: 1, surveyType: 1, level: 1, refId: 1 };
@@ -456,14 +477,14 @@ describe('comments on an IMPORT_EXPORT assessment', () => {
   });
 
   it('saves shared comments, returns them on self and detail, and preserves follow-up validation', async () => {
-    const base = `/api/v1/assessments/self/${split.id}/DOMESTIC`;
+    const base = '/api/v1/assessments/self/DOMESTIC';
     const answers = [
       { questionId: survey.q['Q.REQ'], direction: 'IMPORT', rating: 2, comment: '  Import dock  ' },
       { questionId: survey.q['Q.REQ'], direction: 'EXPORT', rating: 5, comment: 'Import dock' },
       { questionId: survey.q['Q.NONE'], direction: 'EXPORT', na: true, comment: 'Fine' },
     ];
     expect((await adminA.patch(`${base}/answers`).send({ answers })).status).toBe(200);
-    const self = (await adminA.get(base)).body.data;
+    const self = (await adminA.get(base)).body.data.draft;
     const expected = [
       expect.objectContaining({ questionId: survey.q['Q.REQ'], direction: 'IMPORT', comment: 'Import dock' }),
       expect.objectContaining({ questionId: survey.q['Q.REQ'], direction: 'EXPORT', comment: 'Import dock' }),
@@ -482,7 +503,7 @@ describe('comments on an IMPORT_EXPORT assessment', () => {
     for (const comment of ['', '   ', null]) {
       expect((await adminA.patch(`${base}/answers`).send({ answers: [answers[0]] })).status).toBe(200);
       expect((await adminA.patch(`${base}/answers`).send({ answers: [{ ...answers[0], comment }] })).status).toBe(200);
-      const reopened = (await adminA.get(base)).body.data;
+      const reopened = (await adminA.get(base)).body.data.draft;
       expect(reopened.answers).toEqual(expect.arrayContaining([
         expect.objectContaining({ questionId: survey.q['Q.REQ'], direction: 'IMPORT', comment: null }),
         expect.objectContaining({ questionId: survey.q['Q.REQ'], direction: 'EXPORT', comment: null }),

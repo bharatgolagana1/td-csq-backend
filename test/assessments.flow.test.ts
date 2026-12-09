@@ -176,10 +176,11 @@ describe('participant flow', () => {
 });
 
 describe('self-assessment flow', () => {
-  const path = () => `/api/v1/assessments/self/${cycle.id}/INTERNATIONAL`;
+  const path = () => '/api/v1/assessments/self/INTERNATIONAL';
 
   it('the operator rates itself on every active question and the participant records the submission', async () => {
-    const opened = await operator.get(path());
+    expect((await operator.get(path())).body.data).toMatchObject({ draft: null, lastSubmitted: null });
+    const opened = await operator.post(path());
     expect(opened.status).toBe(200);
     expect(opened.body.data).toMatchObject({ stakeholderType: null, questionCount: 27, progress: { answered: 0, total: 27, pct: 0 } });
     expect((await getParticipant(cycle.id, acoId))?.selfAssessment.INTERNATIONAL).toBe('NOT_STARTED');

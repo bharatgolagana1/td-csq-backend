@@ -693,8 +693,10 @@ describe('CSQ end to end: onboarding → cycle → sampling → assessment → s
   });
 
   it('17 · the operator rates itself: the self-assessment carries every active question and the participant records it', async () => {
-    const path = `${API}/assessments/self/${cycleId}/DOMESTIC`;
-    const opened = await adminA.get(path);
+    // Not tied to the cycle: the operator starts one whenever it likes; this cycle uses the latest submitted before it closes.
+    const path = `${API}/assessments/self/DOMESTIC`;
+    expect((await adminA.get(path)).body.data).toMatchObject({ draft: null, lastSubmitted: null });
+    const opened = await adminA.post(path);
     expect(opened.status, JSON.stringify(opened.body)).toBe(200);
     expect(opened.body.data).toMatchObject({ stakeholderType: null, questionCount: 23, assessment: { kind: 'SELF', status: 'DRAFT' }, progress: { answered: 0, total: 23 } });
     expect(questionIds).toEqual(formQuestionIds(opened.body.data));
@@ -707,8 +709,9 @@ describe('CSQ end to end: onboarding → cycle → sampling → assessment → s
     expect(remarked.status, JSON.stringify(remarked.body)).toBe(200);
     const done = await adminA.post(`${path}/submit`);
     expect(done.status, JSON.stringify(done.body)).toBe(200);
-    expect(done.body.data).toMatchObject({ kind: 'SELF', status: 'SUBMITTED' });
-    expectError(await adminA.post(`${path}/submit`), 412, 'PRECONDITION_FAILED');
+    expect(done.body.data).toMatchObject({ kind: 'SELF', cycleId: null, status: 'SUBMITTED' });
+    // Nothing is in progress any more.
+    expectError(await adminA.post(`${path}/submit`), 404, 'NOT_FOUND');
 
     const strip = await adminA.get(`${API}/cycles/current`);
     expect(strip.body.data[0].participant.selfAssessment).toEqual({ DOMESTIC: 'SUBMITTED', INTERNATIONAL: null });

@@ -1,4 +1,4 @@
-// Boot: env → logger → db (+ score-direction and shared-comment migrations) → modules (tasks, settings) → app → scheduler → listen.
+// Boot: env → logger → db (+ score-direction, shared-comment and self-assessment and invitation-token index migrations) → modules (tasks, settings) → app → scheduler → listen.
 import { createApp } from './app.js';
 import { loadEnv } from './config/env.js';
 import { createTokenVerifier } from './core/auth/keycloak.js';
@@ -7,9 +7,10 @@ import { initLogger, logger } from './core/logger.js';
 import { scheduler } from './core/scheduler.js';
 import { APP_NAME, APP_VERSION } from './core/version.js';
 import { registerJobs } from './jobs/index.js';
-import { migrateSharedComments } from './modules/assessments/assessments.migration.js';
+import { migrateSelfAssessmentIndex, migrateSharedComments } from './modules/assessments/assessments.migration.js';
 import { migrateSuperAdminGrants } from './modules/identity/rbac.migration.js';
 import { syncModuleTasks, validateModules } from './modules/index.js';
+import { migrateInvitationTokenIndex } from './modules/invitations/invitations.migration.js';
 import { migrateScoreDirections } from './modules/scoring/scores.migration.js';
 import { ensureSettings } from './modules/settings/settings.service.js';
 
@@ -20,6 +21,8 @@ validateModules();
 await connectDb(env.MONGO_URI);
 await migrateScoreDirections();
 await migrateSharedComments();
+await migrateSelfAssessmentIndex();
+await migrateInvitationTokenIndex();
 await syncModuleTasks();
 await ensureSettings();
 await migrateSuperAdminGrants();

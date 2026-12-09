@@ -7,8 +7,8 @@ import { logger } from '../../core/logger.js';
 import { registerMarketShareFreezeCheck } from '../organisations/market-share.service.js';
 
 import { mailCyclePublished, mailSamplingClosed } from './cycles.notify.js';
-import { findCycleDoc, isMarketShareFrozen, transition } from './cycles.service.js';
-import { bumpParticipantStats, listParticipantDocs, setSelfAssessmentStatus } from './participants.service.js';
+import { findCycleDoc, isMarketShareFrozen, markSelfAssessmentSubmitted, transition } from './cycles.service.js';
+import { bumpParticipantStats, listParticipantDocs } from './participants.service.js';
 
 /** Stats are derived data: a missing participant is logged, never allowed to fail a submission. */
 async function tolerateMissingParticipant(work: () => Promise<unknown>, context: Record<string, unknown>): Promise<void> {
@@ -27,13 +27,18 @@ export function registerCycleHandlers(): void {
   registerMarketShareFreezeCheck(isMarketShareFrozen);
 
   on('assessment.submitted', 'cycles.onAssessmentSubmitted', async (payload, meta: EventMeta) => {
-    await tolerateMissingParticipant(
-      () =>
-        payload.kind === 'CUSTOMER'
-          ? bumpParticipantStats(payload.cycleId, payload.acoId, 'completed', 1, meta.session)
-          : setSelfAssessmentStatus(payload.cycleId, payload.acoId, payload.surveyType, 'SUBMITTED', meta.session),
-      { event: 'assessment.submitted', cycleId: payload.cycleId, acoId: payload.acoId },
-    );
+    // A self-assessment counts for every cycle not yet closed that matches its survey type and answer mode.
+    if (payload.kind === 'SELF') {
+      await markSelfAssessmentSubmitted(payload.acoId, payload.surveyType, payload.answerMode, meta.session);
+      return;
+    }
+    const cycleId = payload.cycleId;
+    if (cycleId === null) throw new AppError('INTERNAL', 'Customer assessment submitted without a cycle', { assessmentId: payload.assessmentId });
+    await tolerateMissingParticipant(() => bumpParticipantStats(cycleId, payload.acoId, 'completed', 1, meta.session), {
+      event: 'assessment.submitted',
+      cycleId,
+      acoId: payload.acoId,
+    });
   });
 
   on('invitation.sent', 'cycles.onInvitationSent', async (payload, meta: EventMeta) => {

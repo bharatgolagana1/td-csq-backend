@@ -14,11 +14,12 @@ import { AppError } from '../../src/core/errors.js';
 import { idString } from '../../src/core/ids.js';
 import { initLogger } from '../../src/core/logger.js';
 import { scheduler } from '../../src/core/scheduler.js';
-import { migrateSharedComments } from '../../src/modules/assessments/assessments.migration.js';
+import { migrateSelfAssessmentIndex, migrateSharedComments } from '../../src/modules/assessments/assessments.migration.js';
 import { ensureMembership } from '../../src/modules/identity/memberships.service.js';
 import type { RoleDoc } from '../../src/modules/identity/roles.model.js';
 import { findRoleByCode } from '../../src/modules/identity/roles.service.js';
 import { UserModel, type UserDoc, type UserStatus } from '../../src/modules/identity/users.model.js';
+import { migrateInvitationTokenIndex } from '../../src/modules/invitations/invitations.migration.js';
 import type { OrganisationDoc, OrgType } from '../../src/modules/organisations/organisations.model.js';
 import { findOrganisationById, findOrganisationByCode } from '../../src/modules/organisations/organisations.service.js';
 import { migrateScoreDirections } from '../../src/modules/scoring/scores.migration.js';
@@ -90,6 +91,8 @@ async function resetDatabase(): Promise<void> {
   await ensureIndexes();
   await migrateScoreDirections();
   await migrateSharedComments();
+  await migrateSelfAssessmentIndex();
+  await migrateInvitationTokenIndex();
 }
 
 export interface CreateTestAppOptions {

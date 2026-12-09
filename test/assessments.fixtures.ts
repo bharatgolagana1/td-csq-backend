@@ -79,11 +79,11 @@ export interface TestSurvey {
  * Display order is a category's direct questions, then its subcategories:
  * FF form: Q.LOW Q.OPT Q.REQ Q.PLAIN · CB form: Q.OPT Q.REQ Q.NONE Q.PLAIN · SELF: all five active.
  */
-export async function createTestSurvey(type: SurveyType): Promise<TestSurvey> {
+export async function createTestSurvey(type: SurveyType, version = 1): Promise<TestSurvey> {
   const survey = await createSurveyFromDefinition({
     code: type,
     name: `${type} test survey`,
-    version: 1,
+    version,
     status: 'PUBLISHED',
     publishedAt: new Date(),
     categories: [

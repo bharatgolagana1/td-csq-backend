@@ -53,6 +53,9 @@ export type InvitationDto = z.infer<typeof invitationResponse>;
 /** Tokens are 43 base64url characters; anything else is simply "unknown" (404). */
 export const tokenParams = z.object({ token: z.string().min(1).max(200) });
 
+/** Which survey of the link a request is about; the link's first open survey when omitted. */
+export const linkQuery = z.object({ surveyType: z.enum(SURVEY_TYPES).optional() }).strict();
+
 export const participantStatusResponse = z.object({
   state: z.enum(INVITATION_STATES),
   /** `tz` is the cycle's zone, so the page can show `assessmentEnd` the way the operator reads it. */
@@ -66,6 +69,12 @@ export const participantStatusResponse = z.object({
   customer: z.object({ nameMasked: z.string(), emailMasked: z.string(), type: z.enum(CUSTOMER_TYPES) }),
   submittedAt: isoString.nullable(),
   expiresAt: isoString,
+  /**
+   * Every survey the link opens, domestic first: a customer sampled for both
+   * survey types of the cycle has one link for both. `state` and `surveyType`
+   * above describe the first one still open.
+   */
+  surveys: z.array(z.object({ surveyType: z.enum(SURVEY_TYPES), state: z.enum(INVITATION_STATES), submittedAt: isoString.nullable() })),
 });
 export type ParticipantStatusDto = z.infer<typeof participantStatusResponse>;
 

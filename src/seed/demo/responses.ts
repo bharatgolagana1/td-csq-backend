@@ -16,9 +16,9 @@ import {
   type AssessmentForm,
   type FormQuestionPlace,
 } from '../../modules/assessments/assessments.form.js';
-import type { AnswerMode, Rating } from '../../modules/assessments/assessments.model.js';
+import { AssessmentModel, type AnswerMode, type Rating } from '../../modules/assessments/assessments.model.js';
 import type { SectionRemarkInput } from '../../modules/assessments/assessments.schemas.js';
-import { patchAnswers, patchSectionRemarks, patchSelfAnswers, patchSelfSectionRemarks, submit, submitSelf } from '../../modules/assessments/assessments.service.js';
+import { patchAnswers, patchSectionRemarks, patchSelfAnswers, patchSelfSectionRemarks, startSelf, submit, submitSelf } from '../../modules/assessments/assessments.service.js';
 import type { SurveyType } from '../../modules/cycles/domain/types.js';
 import { invitationsConfig } from '../../modules/invitations/invitations.config.js';
 import type { InvitationDto } from '../../modules/invitations/invitations.schemas.js';
@@ -195,6 +195,7 @@ async function allInvitations(ctx: RequestContext, cycleId: string, acoId: strin
 }
 
 /** The raw link token of every invitation e-mail the activation sent, read from the notifications log as a demo operator would. */
+/** The link token per customer: a customer's surveys of a cycle share one link, sent in one e-mail. */
 async function invitationTokens(ctx: RequestContext, cycleId: string, acoId: string): Promise<Map<string, string>> {
   const tokens = new Map<string, string>();
   for (let page = 1; ; page += 1) {
@@ -202,8 +203,8 @@ async function invitationTokens(ctx: RequestContext, cycleId: string, acoId: str
     for (const mail of result.data) {
       const url = mail.vars['url'];
       const marker = '/assess/';
-      if (typeof url !== 'string' || !mail.refs.invitationId || !url.includes(marker)) continue;
-      tokens.set(mail.refs.invitationId, url.slice(url.lastIndexOf(marker) + marker.length));
+      if (typeof url !== 'string' || !mail.refs.customerId || !url.includes(marker)) continue;
+      tokens.set(mail.refs.customerId, url.slice(url.lastIndexOf(marker) + marker.length));
     }
     if (result.data.length === 0 || page * 200 >= result.meta.total) break;
   }
@@ -254,21 +255,31 @@ export async function respondToInvitations(
   const { links } = invitationsConfig();
   // A stream of their own, so adding remarks never reshuffled the outcomes and ratings drawn from `rng`.
   const remarkRng = rng.fork('remarks');
+  // One code verifies every survey of a customer's link: its second survey reuses the session.
+  const sessions = new Map<string, string>();
 
   for (const invitation of invitations) {
     const outcome = outcomes.get(invitation.id) ?? 'UNTOUCHED';
     if (outcome === 'UNTOUCHED') continue;
-    const token = tokens.get(invitation.id);
+    const token = tokens.get(invitation.customerId);
     if (token === undefined) throw new Error(`No invitation e-mail found for invitation ${invitation.id}`);
     const opened = momentIn(windowStart, windowEnd, rng);
     await participantStatus(token, opened);
     result.opened += 1;
     if (outcome === 'OPENED') continue;
 
-    const otp = await requestOtp(token, { now: new Date(opened.getTime() + MINUTE) });
-    if (otp.devOtp === undefined) throw new Error('The demo runtime must reveal the OTP (revealOtp) to walk the participant flow');
     const verifiedAt = new Date(opened.getTime() + rng.int(2, 7) * MINUTE);
-    const verified = await verifyOtp(token, otp.devOtp, verifiedAt);
+    let sessionToken = sessions.get(invitation.customerId);
+    if (sessionToken === undefined) {
+      const otp = await requestOtp(token, { now: new Date(opened.getTime() + MINUTE) });
+      if (otp.devOtp === undefined) throw new Error('The demo runtime must reveal the OTP (revealOtp) to walk the participant flow');
+      sessionToken = (await verifyOtp(token, otp.devOtp, verifiedAt)).sessionToken;
+      sessions.set(invitation.customerId, sessionToken);
+    }
+    // This survey's own assessment (verification creates one per survey of the link).
+    const own = await AssessmentModel.findOne({ invitationId: invitation.id }, { _id: 1 }).lean();
+    if (!own) throw new Error(`Invitation ${invitation.id} has no assessment after verification`);
+    const verified = { sessionToken, assessmentId: String(own._id) };
     const surveyId = cycle.surveyVersions[invitation.surveyType];
     if (!surveyId) throw new Error(`Cycle ${cycle.id} pinned no ${invitation.surveyType} survey`);
     const form = await forms.customer(surveyId, invitation.customer.type);
@@ -295,7 +306,12 @@ export async function respondToInvitations(
 
 // --- self-assessments ------------------------------------------------------------
 
-/** The operator's own view of itself, a little rosier than its customers', for every survey type it runs. */
+/**
+ * The operator's own view of itself, a little rosier than its customers', for
+ * every survey type it runs: one self-assessment per cycle, on the cycle's
+ * survey version and answer mode, submitted inside its assessment window so
+ * the cycle uses it.
+ */
 export async function submitSelfAssessments(
   acoCtx: RequestContext,
   cycle: ResponseCycle,
@@ -312,11 +328,15 @@ export async function submitSelfAssessments(
     if (!surveyId) continue;
     const form = await forms.self(surveyId);
     const rosier: RatingProfile = { quality: Math.min(0.98, profile.quality + 0.1), bias: profile.bias };
-    await patchSelfAnswers(acoCtx, cycle.id, surveyType, generateAnswers(form, rosier, rng, { naRate: 0.01, self: true, answerMode: cycle.answerMode }));
-    await patchSelfSectionRemarks(acoCtx, cycle.id, surveyType, generateSectionRemarks(form, remarkRng, { self: true }));
-    const dto = await submitSelf(acoCtx, cycle.id, surveyType);
+    await startSelf(acoCtx, surveyType, { surveyId, answerMode: cycle.answerMode });
+    await patchSelfAnswers(acoCtx, surveyType, generateAnswers(form, rosier, rng, { naRate: 0.01, self: true, answerMode: cycle.answerMode }));
+    await patchSelfSectionRemarks(acoCtx, surveyType, generateSectionRemarks(form, remarkRng, { self: true }));
+    const dto = await submitSelf(acoCtx, surveyType);
     const submittedAt = momentIn(new Date(cycle.assessmentStart.getTime() + 24 * HOUR), new Date(cycle.assessmentEnd.getTime() - 24 * HOUR), rng);
-    backdates.assessments.set(dto.id, { startedAt: new Date(submittedAt.getTime() - 35 * MINUTE), lastSavedAt: new Date(submittedAt.getTime() - MINUTE), submittedAt });
+    const dates = { startedAt: new Date(submittedAt.getTime() - 35 * MINUTE), lastSavedAt: new Date(submittedAt.getTime() - MINUTE), submittedAt };
+    // Now, not with the cycle's other backdates: the cycle is scored as it closes and uses the latest self-assessment submitted before then.
+    await AssessmentModel.updateOne({ _id: dto.id }, { $set: dates });
+    backdates.assessments.set(dto.id, dates);
     submitted += 1;
   }
   return submitted;

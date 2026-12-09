@@ -108,7 +108,8 @@ const schema = new Schema<InvitationDoc>(
 );
 
 // The raw token is never stored; its hash is unique among invitations that have one.
-schema.index({ tokenHash: 1 }, { unique: true, partialFilterExpression: { tokenHash: { $type: 'string' } } });
+// Not unique: a customer's invitations of a cycle (one per survey type) share one link.
+schema.index({ tokenHash: 1 }, { partialFilterExpression: { tokenHash: { $type: 'string' } } });
 // Idempotency key of `sample.locked`: one live (or finished) invitation per sample; a
 // revoked one stays as history and does not block the next lock.
 schema.index(
