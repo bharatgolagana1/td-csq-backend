@@ -35,10 +35,13 @@ export interface Events {
   'invitation.sent': { invitationId: string; cycleId: string; acoId: string };
   'assessment.submitted': {
     assessmentId: string;
-    cycleId: string;
+    /** Null on a SELF assessment, which is not tied to a cycle. */
+    cycleId: string | null;
     acoId: string;
     kind: 'CUSTOMER' | 'SELF';
     surveyType: SurveyType;
+    /** SINGLE or IMPORT_EXPORT: which cycles a SELF assessment can count for. */
+    answerMode: 'SINGLE' | 'IMPORT_EXPORT';
     invitationId?: string;
   };
   'scoring.completed': { cycleId: string; provisional: boolean };

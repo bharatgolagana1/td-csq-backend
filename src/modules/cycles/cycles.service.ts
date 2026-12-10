@@ -18,7 +18,7 @@ import type { OrganisationDoc } from '../organisations/organisations.model.js';
 import { findOrganisationById, findOrganisationsByIds } from '../organisations/organisations.service.js';
 import { getSettingsDoc, type DEFAULT_SETTINGS } from '../settings/settings.service.js';
 
-import type { CycleParticipantDoc } from './cycle-participants.model.js';
+import { CycleParticipantModel, type CycleParticipantDoc } from './cycle-participants.model.js';
 import { CycleModel, type CycleDoc, type CycleWindowDoc, type SurveyVersionRefs } from './cycles.model.js';
 import { mailCyclePublished } from './cycles.notify.js';
 import { assertScheduleAvailable, withCycleScheduleTransaction } from './cycles.schedule.js';
@@ -41,7 +41,7 @@ import { publishedSurveyVersions } from './cycles.surveys.js';
 import { deriveWindows } from './domain/derive.js';
 import { cycleSurveyTypes } from './domain/participants.js';
 import { checkManualTransition, statusAfterPublish, TRANSITION_TABLE } from './domain/transitions.js';
-import type { AnswerMode, CycleStatus, CycleWindows } from './domain/types.js';
+import type { AnswerMode, CycleStatus, CycleWindows, SurveyType } from './domain/types.js';
 import { validateWindows, windowEdge, type WindowProblem } from './domain/windows.js';
 import {
   createParticipants,
@@ -93,6 +93,60 @@ export function cycleAnswerMode(cycle: Pick<CycleDoc, 'answerMode'>): AnswerMode
 
 export async function findCycleDoc(id: string | Types.ObjectId): Promise<CycleDoc | null> {
   return CycleModel.findById(toId(idString(id), 'cycleId')).lean<CycleDoc>();
+}
+
+/** A published cycle an operator takes part in with a survey type, as its self-assessment sees it. */
+export interface Participation {
+  cycleId: string;
+  status: CycleStatus;
+  answerMode: AnswerMode;
+  samplingStart: Date;
+  assessmentEnd: Date;
+}
+
+/** The cycles past DRAFT that `acoId` takes part in with `surveyType`, latest sampling start first. */
+export async function participationsOf(acoId: string, surveyType: SurveyType, session?: ClientSession): Promise<Participation[]> {
+  const participants = await CycleParticipantModel.find({ acoId: toId(acoId, 'acoId'), surveyTypes: surveyType }, { cycleId: 1 }, session ? { session } : {}).lean<
+    Pick<CycleParticipantDoc, 'cycleId'>[]
+  >();
+  if (participants.length === 0) return [];
+  const cycles = await CycleModel.find({ _id: { $in: participants.map((p) => p.cycleId) }, status: { $ne: 'DRAFT' } }, null, session ? { session } : {})
+    .sort({ 'sampling.start.utc': -1, _id: -1 })
+    .lean<CycleDoc[]>();
+  return cycles.map((cycle) => ({
+    cycleId: idString(cycle._id),
+    status: cycle.status,
+    answerMode: cycleAnswerMode(cycle),
+    samplingStart: cycle.sampling.start.utc,
+    assessmentEnd: cycle.assessment.end.utc,
+  }));
+}
+
+/** The operators taking part in a cycle. */
+export async function participantAcoIds(cycleId: string): Promise<string[]> {
+  const ids = await CycleParticipantModel.distinct('acoId', { cycleId: toId(cycleId, 'cycleId') });
+  return ids.map((id) => idString(id));
+}
+
+/** Cycles whose report can still take a newly submitted self-assessment: published and not yet closed. */
+const SELF_COUNTING_STATUSES: readonly CycleStatus[] = ['PUBLISHED', 'SAMPLING_OPEN', 'SAMPLING_CLOSED', 'ASSESSMENT_OPEN'];
+
+/**
+ * A SELF assessment was submitted: in every cycle that will use it (not yet
+ * closed, same survey type and answer mode) the operator's self-assessment
+ * of that type reads SUBMITTED.
+ */
+export async function markSelfAssessmentSubmitted(acoId: string, surveyType: SurveyType, answerMode: AnswerMode, session?: ClientSession): Promise<number> {
+  const cycleIds = (await participationsOf(acoId, surveyType, session))
+    .filter((p) => SELF_COUNTING_STATUSES.includes(p.status) && p.answerMode === answerMode)
+    .map((p) => toId(p.cycleId));
+  if (cycleIds.length === 0) return 0;
+  const result = await CycleParticipantModel.updateMany(
+    { cycleId: { $in: cycleIds }, acoId: toId(acoId, 'acoId'), surveyTypes: surveyType },
+    { $set: { [`selfAssessment.${surveyType}`]: 'SUBMITTED' } },
+    session ? { session } : {},
+  );
+  return result.modifiedCount;
 }
 
 export async function findCyclesByStatus(statuses: readonly CycleStatus[]): Promise<CycleDoc[]> {

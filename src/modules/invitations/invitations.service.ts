@@ -19,9 +19,10 @@ import { deriveReminderSchedule, nextReminder } from '../cycles/domain/derive.js
 import { send } from '../notifications/notifications.service.js';
 import { findOrganisationById } from '../organisations/organisations.service.js';
 
-import { canReceiveReminder, canTransition, INVITATION_STATES, isExpired, transition, type InvitationState } from './domain/states.js';
+import { canReceiveReminder, canTransition, INVITATION_STATES, isExpired, isLive, transition, type InvitationState } from './domain/states.js';
 import { generateToken, hashToken, isWellFormedToken, maskEmail, maskName } from './domain/token.js';
 import { invitationsConfig } from './invitations.config.js';
+import { bySurveyType, rotateGroupToken, siblingsOf, surveyTypesLabel } from './invitations.group.js';
 import { mailContext } from './invitations.mail.js';
 import { InvitationModel, type InvitationDoc, type InvitationOtp } from './invitations.model.js';
 import { customerFacts, cycleFacts, participantFacts, type CustomerFacts, type CycleFacts } from './invitations.peers.js';
@@ -216,6 +217,8 @@ export async function activateCycle(cycleId: string, options: ActivateOptions = 
   const pending = await InvitationModel.find({ cycleId: toId(cycleId), state: 'PENDING' }).sort({ acoId: 1, _id: 1 }).lean<InvitationDoc[]>();
   const result: ActivateResult = { sent: 0, skipped: 0 };
   const lockedByAco = new Map<string, boolean>();
+  // A customer in both survey types gets one e-mail for both: the group is sent by its first pending invitation.
+  const handled = new Set<string>();
   for (const invitation of pending) {
     const acoId = idString(invitation.acoId);
     let locked = lockedByAco.get(acoId);
@@ -227,11 +230,16 @@ export async function activateCycle(cycleId: string, options: ActivateOptions = 
       result.skipped += 1;
       continue;
     }
+    const group = `${acoId}:${idString(invitation.customerId)}`;
+    if (handled.has(group)) continue;
+    handled.add(group);
+    let count = 0;
     const ran = await once('invitation.send', idString(invitation._id), 'activate', async () => {
       const sent = await issueToken(ctx, invitation, cycle, now, 'SEND');
-      return sent ? `sent to ${maskEmail(invitation.email)}` : 'state changed; nothing sent';
+      count = sent.length;
+      return sent.length > 0 ? `sent ${sent.length} survey(s) to ${maskEmail(invitation.email)}` : 'state changed; nothing sent';
     });
-    if (ran.ran) result.sent += 1;
+    if (ran.ran) result.sent += count;
   }
   return result;
 }
@@ -256,37 +264,70 @@ export async function activateOpenCycles(now: Date): Promise<ActivateResult> {
  * RESEND does not, the participant was already counted. Returns false when
  * the invitation changed state underneath (someone else got there first).
  */
-async function issueToken(ctx: AnyContext, invitation: InvitationDoc, cycle: CycleFacts, now: Date, event: 'SEND' | 'RESEND'): Promise<boolean> {
-  const next = transition(invitation.state, event);
-  if (!next.ok) throw new AppError('PRECONDITION_FAILED', next.reason);
+async function issueToken(ctx: AnyContext, invitation: InvitationDoc, cycle: CycleFacts, now: Date, event: 'SEND' | 'RESEND'): Promise<InvitationDoc[]> {
+  const asked = transition(invitation.state, event);
+  if (!asked.ok) throw new AppError('PRECONDITION_FAILED', asked.reason);
+  // The customer's other survey of the cycle shares the link: SEND sends its pending ones
+  // too; RESEND every one not submitted. A sibling left as it is still gets the new link.
+  const siblings = (await siblingsOf(invitation)).filter((member) => !member._id.equals(invitation._id));
+  const isTarget = (member: InvitationDoc) => (event === 'SEND' ? member.state === 'PENDING' : member.state !== 'SUBMITTED' && canTransition(member.state, 'RESEND'));
   const token = generateToken();
-  const updated = await InvitationModel.findOneAndUpdate(
-    { _id: invitation._id, state: invitation.state },
-    { $set: { tokenHash: hashToken(token), previousTokenHashes: [], state: next.state, sentAt: now, expiresAt: cycle.assessment.end, otp: EMPTY_OTP } },
-    { new: true },
-  ).lean<InvitationDoc>();
-  if (!updated) return false;
+  const hash = hashToken(token);
+  // SEND keeps a sibling's earlier link working; RESEND kills every earlier link of the customer.
+  const previousOf = (member: InvitationDoc) => (event === 'SEND' ? [...member.previousTokenHashes, ...(member.tokenHash ? [member.tokenHash] : [])] : []);
+  const issue = async (member: InvitationDoc): Promise<InvitationDoc | null> => {
+    const next = transition(member.state, event);
+    if (!next.ok) return null;
+    return InvitationModel.findOneAndUpdate(
+      { _id: member._id, state: member.state },
+      { $set: { tokenHash: hash, previousTokenHashes: previousOf(member), state: next.state, sentAt: now, expiresAt: cycle.assessment.end, otp: EMPTY_OTP } },
+      { new: true },
+    ).lean<InvitationDoc>();
+  };
 
-  const mail = await mailContext(updated, cycle, now);
+  const first = await issue(invitation);
+  if (!first) return [];
+  const sent = [first];
+  const shared: InvitationDoc[] = [];
+  for (const sibling of siblings) {
+    if (isTarget(sibling)) {
+      const updated = await issue(sibling);
+      if (updated) sent.push(updated);
+      continue;
+    }
+    const updated = await InvitationModel.findOneAndUpdate(
+      { _id: sibling._id, tokenHash: sibling.tokenHash },
+      { $set: { tokenHash: hash, previousTokenHashes: previousOf(sibling), ...(event === 'RESEND' ? { otp: EMPTY_OTP } : {}) } },
+      { new: true },
+    ).lean<InvitationDoc>();
+    if (updated) shared.push(updated);
+  }
+
+  // One e-mail names every survey the link still opens.
+  const open = [...sent, ...shared.filter((member) => isLive(member.state))].sort(bySurveyType);
+  const mail = await mailContext(first, cycle, now);
   await send({
     template: 'assessment-invitation',
-    to: updated.email,
-    vars: { ...mail, url: invitationLink(token) },
-    refs: { cycleId: idString(updated.cycleId), acoId: idString(updated.acoId), customerId: idString(updated.customerId), invitationId: idString(updated._id) },
+    to: first.email,
+    vars: { ...mail, surveyType: surveyTypesLabel(open.map((member) => member.surveyType)), url: invitationLink(token) },
+    refs: { cycleId: idString(first.cycleId), acoId: idString(first.acoId), customerId: idString(first.customerId), invitationId: idString(first._id) },
   });
-  const invitationId = idString(updated._id);
-  await audit(requestContextOf(ctx), {
-    action: event === 'SEND' ? 'invitation.sent' : 'invitation.resent',
-    entity: 'invitation',
-    entityId: invitationId,
-    before: { state: invitation.state },
-    after: { state: updated.state, emailMasked: maskEmail(updated.email), sentAt: now.toISOString(), expiresAt: updated.expiresAt.toISOString() },
-    orgId: idString(updated.acoId),
-  });
-  if (event === 'SEND') {
-    await emit('invitation.sent', { invitationId, cycleId: idString(updated.cycleId), acoId: idString(updated.acoId) }, { ctx });
+  for (const updated of sent) {
+    const before = updated._id.equals(invitation._id) ? invitation : (siblings.find((sibling) => sibling._id.equals(updated._id)) ?? updated);
+    const invitationId = idString(updated._id);
+    await audit(requestContextOf(ctx), {
+      action: event === 'SEND' ? 'invitation.sent' : 'invitation.resent',
+      entity: 'invitation',
+      entityId: invitationId,
+      before: { state: before.state },
+      after: { state: updated.state, surveyType: updated.surveyType, emailMasked: maskEmail(updated.email), sentAt: now.toISOString(), expiresAt: updated.expiresAt.toISOString() },
+      orgId: idString(updated.acoId),
+    });
+    if (event === 'SEND') {
+      await emit('invitation.sent', { invitationId, cycleId: idString(updated.cycleId), acoId: idString(updated.acoId) }, { ctx });
+    }
   }
-  return true;
+  return sent;
 }
 
 // --- reminders --------------------------------------------------------------------
@@ -316,19 +357,30 @@ export async function sendReminders(cycleId: string, now: Date, options: Reminde
   if (options.acoId) filter.acoId = toId(options.acoId, 'acoId');
   const candidates = await InvitationModel.find(filter).sort({ _id: 1 }).lean<InvitationDoc[]>();
 
-  const result: ReminderResult = { sent: 0 };
+  // One reminder per customer and reminder number: a customer in both surveys gets one e-mail for both.
+  const due = new Map<string, { index: number; members: InvitationDoc[] }>();
   for (const invitation of candidates) {
     if (isExpired(invitation, now)) continue;
     const index = options.dueOnly === true ? dueReminderIndex(schedule, invitation.remindersSent, now) : invitation.remindersSent;
     if (index === null) continue;
-    const ran = await once('invitation.reminder', idString(invitation._id), String(index), async () => {
-      await sendReminder(invitation, cycle, index, now);
-      return `reminder ${index + 1} to ${maskEmail(invitation.email)}`;
+    const key = `${idString(invitation.acoId)}:${idString(invitation.customerId)}:${index}`;
+    const entry = due.get(key) ?? { index, members: [] };
+    entry.members.push(invitation);
+    due.set(key, entry);
+  }
+
+  const result: ReminderResult = { sent: 0 };
+  for (const { index, members } of due.values()) {
+    const [lead] = members;
+    if (!lead) continue;
+    const ran = await once('invitation.reminder', idString(lead._id), String(index), async () => {
+      await sendReminder(members, cycle, index, now);
+      return `reminder ${index + 1} to ${maskEmail(lead.email)} (${members.map((member) => member.surveyType).join(', ')})`;
     });
-    if (ran.ran) result.sent += 1;
-    else if (invitation.remindersSent <= index) {
-      // The slot was taken (another instance, or a crash after sending): keep the counter moving.
-      await InvitationModel.updateOne({ _id: invitation._id, remindersSent: { $lte: index } }, { $set: { remindersSent: index + 1 } });
+    if (ran.ran) result.sent += members.length;
+    else {
+      // The slot was taken (another instance, or a crash after sending): keep the counters moving.
+      await InvitationModel.updateMany({ _id: { $in: members.map((member) => member._id) }, remindersSent: { $lte: index } }, { $set: { remindersSent: index + 1 } });
     }
   }
   return result;
@@ -348,26 +400,35 @@ function dueReminderIndex(schedule: readonly string[], sent: number, now: Date):
   }
 }
 
-async function sendReminder(invitation: InvitationDoc, cycle: CycleFacts, index: number, now: Date): Promise<void> {
+async function sendReminder(due: readonly InvitationDoc[], cycle: CycleFacts, index: number, now: Date): Promise<void> {
   // The reminder carries a link of its own (the raw token is never stored, so the
-  // first one cannot be repeated). The earlier links stay valid, a session in
-  // progress is bound to the invitation rather than the token, and the OTP hash is
-  // scoped by the invitation id, so a code in flight keeps working too.
-  const current = await InvitationModel.findById(invitation._id).lean<InvitationDoc>();
-  if (!current || !canReceiveReminder(current.state) || current.tokenHash === null) return;
-  const token = generateToken();
-  const updated = await InvitationModel.findOneAndUpdate(
-    { _id: current._id, state: current.state, tokenHash: current.tokenHash },
-    { $set: { tokenHash: hashToken(token), remindersSent: index + 1, lastReminderAt: now }, $push: { previousTokenHashes: current.tokenHash } },
-    { new: true },
-  ).lean<InvitationDoc>();
-  if (!updated) return;
-  const mail = await mailContext(updated, cycle);
+  // first one cannot be repeated), shared by the customer's surveys of the cycle.
+  // The earlier links stay valid, a session in progress is bound to the
+  // invitations rather than the token, and the code is scoped by the customer's
+  // group, so a code in flight keeps working too.
+  const [lead] = due;
+  if (!lead) return;
+  const group = await siblingsOf(lead);
+  const reminded = group.filter((member) => due.some((entry) => entry._id.equals(member._id)) && canReceiveReminder(member.state) && member.tokenHash !== null);
+  if (reminded.length === 0) return;
+  const { token } = await rotateGroupToken(group, true);
+  await InvitationModel.updateMany({ _id: { $in: reminded.map((member) => member._id) } }, { $set: { remindersSent: index + 1, lastReminderAt: now } });
+  const open = group.filter((member) => canReceiveReminder(member.state));
+  const first = reminded[0] ?? lead;
+  const mail = await mailContext(first, cycle);
   await send({
     template: 'assessment-reminder',
-    to: updated.email,
-    vars: { contactName: mail.contactName, operatorName: mail.operatorName, cycleName: mail.cycleName, surveyType: mail.surveyType, assessmentEnd: mail.assessmentEnd, url: invitationLink(token), reminderNumber: index + 1 },
-    refs: { cycleId: idString(updated.cycleId), acoId: idString(updated.acoId), customerId: idString(updated.customerId), invitationId: idString(updated._id) },
+    to: first.email,
+    vars: {
+      contactName: mail.contactName,
+      operatorName: mail.operatorName,
+      cycleName: mail.cycleName,
+      surveyType: surveyTypesLabel(open.map((member) => member.surveyType)),
+      assessmentEnd: mail.assessmentEnd,
+      url: invitationLink(token),
+      reminderNumber: index + 1,
+    },
+    refs: { cycleId: idString(first.cycleId), acoId: idString(first.acoId), customerId: idString(first.customerId), invitationId: idString(first._id) },
   });
 }
 
@@ -564,7 +625,7 @@ export async function resendInvitation(ctx: RequestContext, id: string): Promise
   const now = new Date();
   if (cycle.assessment.end.getTime() <= now.getTime()) throw new AppError('PRECONDITION_FAILED', 'The assessment window has ended');
   const sent = await issueToken(ctx, invitation, cycle, now, 'RESEND');
-  if (!sent) throw new AppError('CONFLICT', 'The invitation changed; reload and try again');
+  if (sent.length === 0) throw new AppError('CONFLICT', 'The invitation changed; reload and try again');
   return toInvitationDto(await requireVisibleInvitation(ctx, id));
 }
 

@@ -215,6 +215,6 @@ export function assessmentReadiness(assessmentId: string): Promise<ReadinessDto>
 }
 
 /** Locks the assessment; assessments emits `assessment.submitted`, which this module answers with SUBMITTED + thank-you. */
-export function submitAssessment(link: LinkSession, assessmentId: string): Promise<AssessmentDto> {
-  return submit(link, assessmentId);
+export function submitAssessment(link: LinkSession, assessmentId: string, options: { anonymous?: boolean | undefined } = {}): Promise<AssessmentDto> {
+  return submit(link, assessmentId, options);
 }

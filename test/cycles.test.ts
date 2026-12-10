@@ -406,7 +406,7 @@ describe('participants, listeners and monitoring', () => {
     const before = (await getParticipant(cycle2, acoB))?.stats.completed ?? 0;
     const submits = Array.from({ length: 4 }, (_, i) =>
       withTransaction((session) =>
-        emit('assessment.submitted', { assessmentId: `c${i}`, cycleId: cycle2, acoId: acoB, kind: 'CUSTOMER', surveyType: 'DOMESTIC' }, { ctx, session }),
+        emit('assessment.submitted', { assessmentId: `c${i}`, cycleId: cycle2, acoId: acoB, kind: 'CUSTOMER', surveyType: 'DOMESTIC', answerMode: 'SINGLE' }, { ctx, session }),
       ),
     );
     await expect(Promise.all(submits)).resolves.toHaveLength(4);
@@ -417,8 +417,9 @@ describe('participants, listeners and monitoring', () => {
   it('invitation.sent and assessment.submitted feed the participant; an unknown participant is tolerated', async () => {
     const ctx = systemContext('test: cycles listeners');
     await emit('invitation.sent', { invitationId: '0123456789abcdef01234567', cycleId: cycle2, acoId: acoA }, { ctx });
-    await emit('assessment.submitted', { assessmentId: 'a1', cycleId: cycle2, acoId: acoA, kind: 'CUSTOMER', surveyType: 'DOMESTIC' }, { ctx });
-    await emit('assessment.submitted', { assessmentId: 'a2', cycleId: cycle2, acoId: acoA, kind: 'SELF', surveyType: 'INTERNATIONAL' }, { ctx });
+    await emit('assessment.submitted', { assessmentId: 'a1', cycleId: cycle2, acoId: acoA, kind: 'CUSTOMER', surveyType: 'DOMESTIC', answerMode: 'SINGLE' }, { ctx });
+    // A self-assessment belongs to no cycle: every open cycle of the operator with that survey type and answer mode records it.
+    await emit('assessment.submitted', { assessmentId: 'a2', cycleId: null, acoId: acoA, kind: 'SELF', surveyType: 'INTERNATIONAL', answerMode: 'SINGLE' }, { ctx });
     await emit('invitation.sent', { invitationId: '0123456789abcdef01234567', cycleId: cycle2, acoId: acoE }, { ctx });
     const a = await getParticipant(cycle2, acoA);
     expect(a?.stats).toEqual({ invited: 1, started: 0, completed: 1 });

@@ -1,5 +1,5 @@
 import { layout, link, paragraphs } from './html.js';
-import { surveyHeading } from './survey.js';
+import { isBothSurveys, surveyHeading } from './survey.js';
 import type { Template } from './types.js';
 
 export interface AssessmentInvitationVars {
@@ -8,7 +8,7 @@ export interface AssessmentInvitationVars {
   operatorName: string;
   airportName: string;
   cycleName: string;
-  /** "Domestic" or "International": a customer in both gets one invitation per survey. */
+  /** "Domestic", "International", or "Domestic and International": a customer in both gets one link for both. */
   surveyType: string;
   assessmentStart: string;
   assessmentEnd: string;
@@ -24,7 +24,9 @@ export const assessmentInvitation: Template<AssessmentInvitationVars> = {
     const lines = [
       `Dear ${vars.contactName},`,
       `${vars.customerName} has been selected to assess the ${vars.surveyType.toLowerCase()} cargo services of ${where} in the ${common.brandName} Cargo Service Quality survey "${vars.cycleName}".`,
-      `The assessment is open from ${vars.assessmentStart} until ${vars.assessmentEnd}. It takes about ten minutes; you can save and continue later.`,
+      isBothSurveys(vars.surveyType)
+        ? `The assessment is open from ${vars.assessmentStart} until ${vars.assessmentEnd}. The link below opens both surveys; each takes about ten minutes and is submitted on its own, and you can save and continue later.`
+        : `The assessment is open from ${vars.assessmentStart} until ${vars.assessmentEnd}. It takes about ten minutes; you can save and continue later.`,
       'Open your personal link below. We will e-mail you a one-time code to confirm it is you; no registration or password is needed.',
       'Your answers are confidential: the operator sees aggregated results only.',
     ];

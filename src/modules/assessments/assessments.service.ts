@@ -7,7 +7,7 @@ import type { RequestContext } from '../../core/auth/session.js';
 import { requestContextOf, systemContext, type AnyContext } from '../../core/auth/system.js';
 import { withTransaction } from '../../core/db.js';
 import { AppError } from '../../core/errors.js';
-import { emit, type CycleStatus, type SurveyType } from '../../core/events.js';
+import { emit, type SurveyType } from '../../core/events.js';
 import { and } from '../../core/filters.js';
 import { idString, toId } from '../../core/ids.js';
 import { pageOf, parseSort, skipLimit, type Page, type SortSpec } from '../../core/pagination.js';
@@ -17,6 +17,7 @@ import { findOrganisationsByIds } from '../organisations/organisations.service.j
 import { getSettingsDoc } from '../settings/settings.service.js';
 
 import {
+  formQuestions,
   sharedAnswers,
   sharedComments,
   answerDirections,
@@ -50,12 +51,12 @@ import type {
   SectionRemarkDto,
   SectionRemarkInput,
   SelfAssessmentDto,
+  SelfOverviewDto,
+  SelfTypesDto,
 } from './assessments.schemas.js';
-import { customerForm, customerRef, cycleRef, participantRef, selfForm, type CycleRef } from './assessments.sources.js';
+import { customerForm, customerRef, cycleOperatorIds, cycleRef, latestAnswerMode, operatorRef, participantRef, publishedSurveyId, selfForm, type CycleRef } from './assessments.sources.js';
 
 /** A self-assessment may be opened, saved and submitted while the cycle is in one of these. */
-export const SELF_OPEN_STATUSES: readonly CycleStatus[] = ['SAMPLING_OPEN', 'SAMPLING_CLOSED', 'ASSESSMENT_OPEN'];
-
 // --- views ------------------------------------------------------------------
 
 /** An assessment stored before answer modes existed has none: it was answered one rating per question. */
@@ -95,7 +96,7 @@ function sectionRemarksInFormOrder(form: AssessmentForm, doc: AssessmentDoc): Se
 export function toAssessmentDto(doc: AssessmentDoc): AssessmentDto {
   return {
     id: idString(doc._id),
-    cycleId: idString(doc.cycleId),
+    cycleId: doc.cycleId ? idString(doc.cycleId) : null,
     acoId: idString(doc.acoId),
     airportId: idString(doc.airportId),
     surveyId: doc.surveyId,
@@ -305,8 +306,11 @@ function isLinkSession(actor: RequestContext | LinkSession): actor is LinkSessio
 /** The actor may act on this assessment: a participant link on its own CUSTOMER assessment; an operator on its own. */
 function assertActorMayAccess(actor: RequestContext | LinkSession, doc: AssessmentDoc): void {
   if (isLinkSession(actor)) {
-    const claimed = actor.claims['asg'];
-    const ok = actor.audience === 'participant' && doc.kind === 'CUSTOMER' && (typeof claimed !== 'string' || claimed === idString(doc._id));
+    // A link covering both of a customer's surveys names both assessments (`asgs`); an older session names one (`asg`).
+    const many = actor.claims['asgs'];
+    const one = actor.claims['asg'];
+    const claimed = Array.isArray(many) ? many.filter((entry): entry is string => typeof entry === 'string') : typeof one === 'string' ? [one] : null;
+    const ok = actor.audience === 'participant' && doc.kind === 'CUSTOMER' && (claimed === null || claimed.includes(idString(doc._id)));
     if (!ok) throw new AppError('NOT_FOUND', 'Assessment not found');
     return;
   }
@@ -323,7 +327,12 @@ function assertActorMayAccess(actor: RequestContext | LinkSession, doc: Assessme
  * react; a failing listener rolls the submit back); audits
  * `assessment.submitted`.
  */
-export async function submit(actor: RequestContext | LinkSession, assessmentId: string): Promise<AssessmentDto> {
+export interface SubmitOptions {
+  /** A customer's "Submit anonymously" (ignored on a SELF assessment). */
+  anonymous?: boolean | undefined;
+}
+
+export async function submit(actor: RequestContext | LinkSession, assessmentId: string, options: SubmitOptions = {}): Promise<AssessmentDto> {
   const doc = await requireAssessment(assessmentId);
   assertActorMayAccess(actor, doc);
   if (doc.status === 'SUBMITTED') throw new AppError('PRECONDITION_FAILED', 'Assessment already submitted');
@@ -341,7 +350,11 @@ export async function submit(actor: RequestContext | LinkSession, assessmentId: 
   const updated = await withTransaction(async (session) => {
     const submitted = await AssessmentModel.findOneAndUpdate(
       { _id: doc._id, status: 'DRAFT' },
-      { $set: { status: 'SUBMITTED', submittedAt: now, answeredCount: ready.answered, questionCount: ready.total } },
+      {
+        $set: { status: 'SUBMITTED', submittedAt: now, answeredCount: ready.answered, questionCount: ready.total, anonymous: doc.kind === 'CUSTOMER' && options.anonymous === true },
+        // A submitted self-assessment is no longer the one in progress.
+        $unset: { openSelfKey: 1 },
+      },
       { new: true, session },
     ).lean<AssessmentDoc | null>();
     if (!submitted) throw new AppError('PRECONDITION_FAILED', 'Assessment already submitted');
@@ -349,10 +362,11 @@ export async function submit(actor: RequestContext | LinkSession, assessmentId: 
       'assessment.submitted',
       {
         assessmentId: idString(doc._id),
-        cycleId: idString(doc.cycleId),
+        cycleId: doc.cycleId ? idString(doc.cycleId) : null,
         acoId: idString(doc.acoId),
         kind: doc.kind,
         surveyType: doc.surveyType,
+        answerMode: answerModeOf(doc),
         ...(doc.invitationId ? { invitationId: idString(doc.invitationId) } : {}),
       },
       { ctx, session },
@@ -367,11 +381,12 @@ export async function submit(actor: RequestContext | LinkSession, assessmentId: 
     after: {
       kind: doc.kind,
       surveyType: doc.surveyType,
-      cycleId: idString(doc.cycleId),
+      cycleId: doc.cycleId ? idString(doc.cycleId) : null,
       invitationId: doc.invitationId ? idString(doc.invitationId) : null,
       answeredCount: ready.answered,
       questionCount: ready.total,
       submittedAt: now.toISOString(),
+      anonymous: updated.anonymous === true,
     },
     orgId: idString(doc.acoId),
   });
@@ -379,93 +394,206 @@ export async function submit(actor: RequestContext | LinkSession, assessmentId: 
 }
 
 // --- self assessment --------------------------------------------------------
+//
+// An operator's self-assessment is not tied to a cycle: it may start, save and
+// submit one whenever it likes, per survey type, as often as it likes. One
+// draft per survey type is in progress at a time (`openSelfKey`); every
+// submitted one stays in the history. A cycle uses the latest one submitted
+// before its assessment window closed, in the cycle's answer mode
+// (`selfAssessmentForCycle`).
 
-/**
- * The operator's SELF assessment for a cycle and survey type, created on
- * first access by the signed-in user. Only while the cycle is between
- * SAMPLING_OPEN and ASSESSMENT_OPEN, and only for a survey type the
- * operator takes part in.
- */
-async function getOrCreateSelfDoc(ctx: RequestContext, cycleId: string, surveyType: SurveyType): Promise<AssessmentDoc> {
+function openSelfKey(acoId: string, surveyType: SurveyType): string {
+  return `${acoId}:${surveyType}`;
+}
+
+async function requireSelfOperator(ctx: RequestContext, surveyType: SurveyType): Promise<{ acoId: string; airportId: string }> {
   assertScope(ctx, 'ACO');
   const acoId = ctx.org.id;
-  const cycle = await cycleRef(ctx, cycleId);
-  const participant = await participantRef(cycleId, acoId);
-  if (!participant) throw new AppError('NOT_FOUND', 'Cycle not found');
-  if (!participant.surveyTypes.includes(surveyType)) {
-    throw new AppError('PRECONDITION_FAILED', `${ctx.org.code} does not take part in the ${surveyType} survey of this cycle`, { surveyType });
+  const operator = await operatorRef(acoId);
+  if (!operator) throw new AppError('NOT_FOUND', 'Operator not found');
+  if (!operator.surveyTypes.includes(surveyType)) {
+    throw new AppError('PRECONDITION_FAILED', `${ctx.org.code} does not run ${surveyType.toLowerCase()} operations`, { surveyType });
   }
-  if (!SELF_OPEN_STATUSES.includes(cycle.status)) {
-    throw new AppError('PRECONDITION_FAILED', `Self-assessment is not open while the cycle is ${cycle.status}`, { status: cycle.status });
-  }
-  const surveyId = pinnedSurveyId(cycle, surveyType);
-  const key = { cycleId: toId(cycleId), acoId: toId(acoId), surveyType, kind: 'SELF' as const };
-  const existing = await AssessmentModel.findOne(key).lean<AssessmentDoc>();
-  if (existing) return existing;
+  if (operator.airportId === null) throw new AppError('PRECONDITION_FAILED', 'The operator is not linked to an airport', { acoId });
+  return { acoId, airportId: operator.airportId };
+}
 
-  const form = await selfForm(surveyId);
-  const doc = await AssessmentModel.findOneAndUpdate(
-    key,
-    {
-      $setOnInsert: {
-        ...key,
-        answerMode: cycle.answerMode,
-        airportId: toId(participant.airportId),
-        surveyId,
-        customerId: null,
-        customerType: null,
-        invitationId: null,
-        userId: toId(ctx.user.id),
-        status: 'DRAFT',
-        answers: [],
-        sectionRemarks: [],
-        answeredCount: 0,
-        questionCount: readinessOf(form, [], cycle.answerMode).total,
-        startedAt: new Date(),
-        lastSavedAt: null,
-        submittedAt: null,
-      },
-    },
-    { upsert: true, new: true },
-  ).lean<AssessmentDoc | null>();
-  if (!doc) throw new AppError('INTERNAL', 'Self-assessment upsert returned nothing');
+/**
+ * The draft in progress for the operator and survey type, or null. A draft
+ * saved before self-assessments left the cycles is adopted (the latest saved
+ * one), so no work is lost.
+ */
+async function findOpenSelf(acoId: string, surveyType: SurveyType): Promise<AssessmentDoc | null> {
+  const key = openSelfKey(acoId, surveyType);
+  const open = await AssessmentModel.findOne({ openSelfKey: key }).lean<AssessmentDoc>();
+  if (open) return open;
+  const legacy = await AssessmentModel.findOne({ acoId: toId(acoId), surveyType, kind: 'SELF', status: 'DRAFT', lastSavedAt: { $ne: null }, openSelfKey: { $exists: false } })
+    .sort({ lastSavedAt: -1 })
+    .lean<AssessmentDoc>();
+  if (!legacy) return null;
+  try {
+    return await AssessmentModel.findOneAndUpdate({ _id: legacy._id, status: 'DRAFT', openSelfKey: { $exists: false } }, { $set: { openSelfKey: key } }, { new: true }).lean<AssessmentDoc>();
+  } catch (error) {
+    // Another request adopted or started one first: that one is the draft.
+    if ((error as { code?: number }).code === 11000) return AssessmentModel.findOne({ openSelfKey: key }).lean<AssessmentDoc>();
+    throw error;
+  }
+}
+
+async function requireOpenSelf(ctx: RequestContext, surveyType: SurveyType): Promise<AssessmentDoc> {
+  const { acoId } = await requireSelfOperator(ctx, surveyType);
+  const doc = await findOpenSelf(acoId, surveyType);
+  if (!doc) throw new AppError('NOT_FOUND', 'No self-assessment in progress; start one first');
   return doc;
 }
 
-export async function getOrCreateSelf(ctx: RequestContext, cycleId: string, surveyType: SurveyType): Promise<AssessmentDto> {
-  return toAssessmentDto(await getOrCreateSelfDoc(ctx, cycleId, surveyType));
+/** The latest submitted self-assessment of the operator and type, or null. */
+async function latestSubmittedSelf(acoId: string, surveyType: SurveyType, filter: FilterQuery<AssessmentDoc> = {}): Promise<AssessmentDoc | null> {
+  return AssessmentModel.findOne({ acoId: toId(acoId), surveyType, kind: 'SELF', status: 'SUBMITTED', ...filter })
+    .sort({ submittedAt: -1, _id: -1 })
+    .lean<AssessmentDoc>();
 }
 
-/** `GET /assessments/self/:cycleId/:surveyType`: form, progress, the saved answers and section remarks. */
-export async function getSelfAssessment(ctx: RequestContext, cycleId: string, surveyType: SurveyType): Promise<SelfAssessmentDto> {
-  const doc = await getOrCreateSelfDoc(ctx, cycleId, surveyType);
-  const form = await selfForm(doc.surveyId);
+function selfAssessmentView(doc: AssessmentDoc, form: AssessmentForm): SelfAssessmentDto {
   return { ...formView(doc, form), answers: sharedAnswers(doc.answers).map(toAnswerDto), sectionRemarks: sectionRemarksInFormOrder(form, doc) };
 }
 
-export async function patchSelfAnswers(
-  ctx: RequestContext,
-  cycleId: string,
-  surveyType: SurveyType,
-  answers: readonly AnswerInput[],
-): Promise<PatchAnswersResult> {
-  const doc = await getOrCreateSelfDoc(ctx, cycleId, surveyType);
+/** `GET /assessments/self`: the survey types the operator runs, each with a self-assessment of its own. */
+export async function getSelfTypes(ctx: RequestContext): Promise<SelfTypesDto> {
+  assertScope(ctx, 'ACO');
+  const operator = await operatorRef(ctx.org.id);
+  if (!operator) throw new AppError('NOT_FOUND', 'Operator not found');
+  return { surveyTypes: operator.surveyTypes };
+}
+
+/**
+ * `GET /assessments/self/:surveyType`: the draft in progress (with its form and
+ * answers) if there is one, and the latest submitted self-assessment. Opens
+ * nothing.
+ */
+export async function getSelfOverview(ctx: RequestContext, surveyType: SurveyType): Promise<SelfOverviewDto> {
+  const { acoId } = await requireSelfOperator(ctx, surveyType);
+  const [open, latest, answerMode] = await Promise.all([findOpenSelf(acoId, surveyType), latestSubmittedSelf(acoId, surveyType), latestAnswerMode(acoId, surveyType)]);
+  return {
+    surveyType,
+    answerMode,
+    draft: open ? selfAssessmentView(open, await selfForm(open.surveyId)) : null,
+    lastSubmitted: latest?.submittedAt ? { id: idString(latest._id), submittedAt: latest.submittedAt.toISOString(), answerMode: answerModeOf(latest) } : null,
+  };
+}
+
+/** A survey version and answer mode to start a self-assessment on instead of the defaults (the demo seed back-fills past cycles). */
+export interface SelfPin {
+  surveyId: string;
+  answerMode: AnswerMode;
+}
+
+/**
+ * `POST /assessments/self/:surveyType`: the draft in progress, started now if
+ * there is none, on the latest published survey version and in the answer
+ * mode of the operator's latest cycle with this survey type.
+ */
+export async function startSelf(ctx: RequestContext, surveyType: SurveyType, pin?: SelfPin): Promise<SelfAssessmentDto> {
+  const { acoId, airportId } = await requireSelfOperator(ctx, surveyType);
+  const existing = await findOpenSelf(acoId, surveyType);
+  if (existing) return selfAssessmentView(existing, await selfForm(existing.surveyId));
+
+  const surveyId = pin?.surveyId ?? (await publishedSurveyId(surveyType));
+  if (!surveyId) throw new AppError('PRECONDITION_FAILED', `No ${surveyType.toLowerCase()} survey is published yet`, { surveyType });
+  const answerMode = pin?.answerMode ?? (await latestAnswerMode(acoId, surveyType));
+  const form = await selfForm(surveyId);
+  const key = openSelfKey(acoId, surveyType);
+  let doc: AssessmentDoc | null;
+  try {
+    doc = await AssessmentModel.findOneAndUpdate(
+      { openSelfKey: key },
+      {
+        $setOnInsert: {
+          openSelfKey: key,
+          cycleId: null,
+          acoId: toId(acoId),
+          airportId: toId(airportId),
+          surveyId,
+          surveyType,
+          kind: 'SELF',
+          answerMode,
+          customerId: null,
+          customerType: null,
+          invitationId: null,
+          userId: toId(ctx.user.id),
+          status: 'DRAFT',
+          answers: [],
+          sectionRemarks: [],
+          answeredCount: 0,
+          questionCount: readinessOf(form, [], answerMode).total,
+          startedAt: new Date(),
+          lastSavedAt: null,
+          submittedAt: null,
+          anonymous: false,
+        },
+      },
+      { upsert: true, new: true },
+    ).lean<AssessmentDoc | null>();
+  } catch (error) {
+    // Two first clicks at once: the other request's upsert won.
+    if ((error as { code?: number }).code !== 11000) throw error;
+    doc = await AssessmentModel.findOne({ openSelfKey: key }).lean<AssessmentDoc>();
+  }
+  if (!doc) throw new AppError('INTERNAL', 'Self-assessment upsert returned nothing');
+  return selfAssessmentView(doc, doc.surveyId === surveyId ? form : await selfForm(doc.surveyId));
+}
+
+export async function patchSelfAnswers(ctx: RequestContext, surveyType: SurveyType, answers: readonly AnswerInput[]): Promise<PatchAnswersResult> {
+  const doc = await requireOpenSelf(ctx, surveyType);
   return patchAnswers(idString(doc._id), answers);
 }
 
-export async function patchSelfSectionRemarks(
-  ctx: RequestContext,
-  cycleId: string,
-  surveyType: SurveyType,
-  sectionRemarks: readonly SectionRemarkInput[],
-): Promise<PatchSectionRemarksResult> {
-  const doc = await getOrCreateSelfDoc(ctx, cycleId, surveyType);
+export async function patchSelfSectionRemarks(ctx: RequestContext, surveyType: SurveyType, sectionRemarks: readonly SectionRemarkInput[]): Promise<PatchSectionRemarksResult> {
+  const doc = await requireOpenSelf(ctx, surveyType);
   return patchSectionRemarks(idString(doc._id), sectionRemarks);
 }
 
-export async function submitSelf(ctx: RequestContext, cycleId: string, surveyType: SurveyType): Promise<AssessmentDto> {
-  const doc = await getOrCreateSelfDoc(ctx, cycleId, surveyType);
+export async function submitSelf(ctx: RequestContext, surveyType: SurveyType): Promise<AssessmentDto> {
+  const doc = await requireOpenSelf(ctx, surveyType);
   return submit(ctx, idString(doc._id));
+}
+
+/**
+ * The self-assessment a cycle uses for one operator and survey type: the
+ * latest submitted before the cycle's assessment window closed, in the
+ * cycle's answer mode. Null when there is none.
+ */
+async function selfAssessmentForCycle(cycle: CycleRef, acoId: string, surveyType: SurveyType): Promise<AssessmentDoc | null> {
+  return latestSubmittedSelf(acoId, surveyType, {
+    submittedAt: { $lte: cycle.assessmentEnd },
+    ...(cycle.answerMode === 'SINGLE' ? { answerMode: { $in: ['SINGLE', null] } } : { answerMode: cycle.answerMode }),
+  });
+}
+
+/**
+ * A self-assessment's answers keyed to the cycle's survey version: versions
+ * give their questions new ids but keep the codes, so an answer moves to the
+ * question with the same code; a question the cycle's version dropped leaves
+ * its answer out.
+ */
+async function answersForSurvey(doc: AssessmentDoc, surveyId: string | undefined, forms: Map<string, AssessmentForm>): Promise<StoredAnswer[]> {
+  const answers = sharedAnswers(doc.answers);
+  if (!surveyId || surveyId === doc.surveyId) return answers;
+  const formOf = async (id: string) => {
+    let form = forms.get(id);
+    if (!form) {
+      form = await selfForm(id);
+      forms.set(id, form);
+    }
+    return form;
+  };
+  const codeOf = new Map(formQuestions(await formOf(doc.surveyId)).map((q) => [q.id, q.code]));
+  const idOf = new Map(formQuestions(await formOf(surveyId)).map((q) => [q.code, q.id]));
+  return answers.flatMap((answer) => {
+    const code = codeOf.get(answer.questionId);
+    const questionId = code === undefined ? undefined : idOf.get(code);
+    return questionId === undefined ? [] : [{ ...answer, questionId }];
+  });
 }
 
 // --- for scoring ------------------------------------------------------------
@@ -473,6 +601,7 @@ export async function submitSelf(ctx: RequestContext, cycleId: string, surveyTyp
 /** A SUBMITTED assessment as the scoring engine consumes it (`SubmittedAssessment` plus its identifiers). */
 export interface SubmittedAssessmentView {
   id: string;
+  /** The cycle asked for; a self-assessment's own cycle does not matter. */
   cycleId: string;
   acoId: string;
   surveyType: SurveyType;
@@ -485,13 +614,17 @@ export interface SubmittedAssessmentView {
   answers: AnswerDto[];
 }
 
+/**
+ * The SUBMITTED assessments behind one operator's figures in a cycle: its
+ * customers' (oldest first) and, per survey type, the self-assessment the
+ * cycle uses (`selfAssessmentForCycle`), its answers keyed to the cycle's
+ * survey version.
+ */
 export async function listSubmitted(cycleId: string, acoId: string, kind?: AssessmentKind): Promise<SubmittedAssessmentView[]> {
-  const filter: FilterQuery<AssessmentDoc> = { cycleId: toId(cycleId), acoId: toId(acoId), status: 'SUBMITTED' };
-  if (kind) filter.kind = kind;
-  const docs = await AssessmentModel.find(filter).sort({ submittedAt: 1 }).lean<AssessmentDoc[]>();
-  return docs.map((doc) => ({
+  const views: SubmittedAssessmentView[] = [];
+  const view = (doc: AssessmentDoc, answers: readonly StoredAnswer[]): SubmittedAssessmentView => ({
     id: idString(doc._id),
-    cycleId: idString(doc.cycleId),
+    cycleId,
     acoId: idString(doc.acoId),
     surveyType: doc.surveyType,
     kind: doc.kind,
@@ -499,8 +632,55 @@ export async function listSubmitted(cycleId: string, acoId: string, kind?: Asses
     customerId: doc.customerId ? idString(doc.customerId) : null,
     ...(doc.customerType ? { customerType: doc.customerType } : {}),
     submittedAt: doc.submittedAt?.toISOString() ?? doc.updatedAt.toISOString(),
-    answers: sharedAnswers(doc.answers).map(toAnswerDto),
-  }));
+    answers: sharedAnswers([...answers]).map(toAnswerDto),
+  });
+  if (kind !== 'SELF') {
+    const docs = await AssessmentModel.find({ cycleId: toId(cycleId), acoId: toId(acoId), kind: 'CUSTOMER', status: 'SUBMITTED' })
+      .sort({ submittedAt: 1 })
+      .lean<AssessmentDoc[]>();
+    views.push(...docs.map((doc) => view(doc, doc.answers)));
+  }
+  if (kind !== 'CUSTOMER') {
+    const cycle = await cycleRef(systemContext(`assessments: self-assessments for cycle ${cycleId}`), cycleId);
+    const participant = await participantRef(cycleId, acoId);
+    const forms = new Map<string, AssessmentForm>();
+    for (const surveyType of participant?.surveyTypes ?? []) {
+      const self = await selfAssessmentForCycle(cycle, acoId, surveyType);
+      if (self) views.push(view(self, await answersForSurvey(self, cycle.surveyVersions[surveyType] ?? undefined, forms)));
+    }
+  }
+  return views;
+}
+
+/**
+ * What belongs to a cycle in the history and its export: its customer
+ * assessments, a self-assessment opened in it before they left the cycles,
+ * and the self-assessments it uses (one per operator and survey type).
+ */
+async function cycleMembership(cycleId: string, options: { acoId?: string | undefined; kind?: AssessmentKind | undefined } = {}): Promise<FilterQuery<AssessmentDoc>> {
+  const own: FilterQuery<AssessmentDoc> = { cycleId: toId(cycleId) };
+  if (options.kind === 'CUSTOMER') return own;
+  let selfIds: Types.ObjectId[] = [];
+  try {
+    const cycle = await cycleRef(systemContext(`assessments: history of cycle ${cycleId}`), cycleId);
+    selfIds = (await selfDocsForCycle(cycle, options.acoId ? [options.acoId] : await cycleOperatorIds(cycleId))).map((doc) => doc._id);
+  } catch (error) {
+    if (!(error instanceof AppError && error.code === 'NOT_FOUND')) throw error;
+  }
+  return selfIds.length === 0 ? own : { $or: [own, { _id: { $in: selfIds } }] };
+}
+
+/** The self-assessments a cycle uses, one per operator and survey type, as documents. */
+async function selfDocsForCycle(cycle: CycleRef, acoIds: readonly string[]): Promise<AssessmentDoc[]> {
+  const docs: AssessmentDoc[] = [];
+  for (const acoId of acoIds) {
+    const participant = await participantRef(cycle.id, acoId);
+    for (const surveyType of participant?.surveyTypes ?? []) {
+      const self = await selfAssessmentForCycle(cycle, acoId, surveyType);
+      if (self) docs.push(self);
+    }
+  }
+  return docs;
 }
 
 // --- signed-in history ------------------------------------------------------
@@ -517,10 +697,10 @@ function scopeFilter(ctx: RequestContext): FilterQuery<AssessmentDoc> {
   }
 }
 
-const UNKNOWN_CYCLE = (id: string): HistoryRowDto['cycle'] => ({ id, code: '?', name: 'Unknown cycle' });
+const UNKNOWN_CYCLE = (id: string): NonNullable<HistoryRowDto['cycle']> => ({ id, code: '?', name: 'Unknown cycle' });
 
-async function cycleSummaries(ctx: RequestContext, docs: readonly AssessmentDoc[]): Promise<Map<string, HistoryRowDto['cycle']>> {
-  const ids = [...new Set(docs.map((doc) => idString(doc.cycleId)))];
+async function cycleSummaries(ctx: RequestContext, docs: readonly AssessmentDoc[]): Promise<Map<string, NonNullable<HistoryRowDto['cycle']>>> {
+  const ids = [...new Set(docs.flatMap((doc) => (doc.cycleId ? [idString(doc.cycleId)] : [])))];
   const refs = await Promise.all(
     ids.map(async (id) => {
       try {
@@ -555,7 +735,7 @@ function ownScores(doc: AssessmentDoc): OwnScores {
   return { ...NO_SCORES, importScore: ownScoreByDirection(doc.answers, 'IMPORT'), exportScore: ownScoreByDirection(doc.answers, 'EXPORT') };
 }
 
-/** History rows; a customer's identity per `revealsIdentity`, its scores only with `assessments.scores` (a self-assessment shows both), and only once SUBMITTED. */
+/** History rows; a customer's identity per `revealsIdentity` (never to an operator or airport when it answered anonymously), its scores only with `assessments.scores` (a self-assessment shows both), and only once SUBMITTED. */
 async function toHistoryRows(ctx: RequestContext, docs: readonly AssessmentDoc[]): Promise<HistoryRowDto[]> {
   const reveal = revealsIdentity(ctx, await getSettingsDoc());
   const customerScores = ctx.tasks.has('assessments.scores');
@@ -569,11 +749,13 @@ async function toHistoryRows(ctx: RequestContext, docs: readonly AssessmentDoc[]
     const acoId = idString(doc.acoId);
     const operator = operators.get(acoId);
     const identity = identities[index] ?? { name: null, email: null };
-    const revealed = doc.kind === 'SELF' || reveal;
+    // An anonymous customer is named to platform staff only, whatever the reveal setting.
+    const revealed = doc.kind === 'SELF' || (reveal && (doc.anonymous !== true || ctx.scope.kind === 'PLATFORM'));
     const assessor = assessorView(identity, revealed);
     return {
       id,
-      cycle: cycles.get(idString(doc.cycleId)) ?? UNKNOWN_CYCLE(idString(doc.cycleId)),
+      // A self-assessment belongs to no cycle (one opened before that rule still names its own).
+      cycle: doc.cycleId ? (cycles.get(idString(doc.cycleId)) ?? UNKNOWN_CYCLE(idString(doc.cycleId))) : null,
       operator: { id: acoId, code: operator?.code ?? '?', name: operator?.name ?? 'Unknown operator' },
       kind: doc.kind,
       surveyType: doc.surveyType,
@@ -583,6 +765,7 @@ async function toHistoryRows(ctx: RequestContext, docs: readonly AssessmentDoc[]
       assessorName: assessor.name,
       assessorEmailMasked: revealed && identity.email !== null ? maskEmail(identity.email) : null,
       assessor,
+      anonymous: doc.anonymous === true,
       status: doc.status,
       progress: progressOf(doc.answeredCount, doc.questionCount),
       startedAt: doc.startedAt.toISOString(),
@@ -626,13 +809,13 @@ const HISTORY_FILTER: FilterQuery<AssessmentDoc> = {
 
 export async function listAssessments(ctx: RequestContext, query: AssessmentListQuery): Promise<Page<HistoryRowDto>> {
   const requested: FilterQuery<AssessmentDoc> = {};
-  if (query.cycleId) requested.cycleId = toId(query.cycleId);
   if (query.acoId) requested.acoId = toId(query.acoId);
   if (query.kind) requested.kind = query.kind;
   if (query.status) requested.status = query.status;
   if (query.customerType) requested.customerType = query.customerType;
   if (query.surveyType) requested.surveyType = query.surveyType;
-  const filter = and<AssessmentDoc>(scopeFilter(ctx), HISTORY_FILTER, requested);
+  const ofCycle = query.cycleId ? await cycleMembership(query.cycleId, { acoId: query.acoId, kind: query.kind }) : {};
+  const filter = and<AssessmentDoc>(scopeFilter(ctx), HISTORY_FILTER, requested, ofCycle);
   // Default: newest first by the date shown, submitted rows and saved drafts together.
   const sort = historySort(parseSort(query.sort, SORTABLE, '-activityAt'));
   const { skip, limit } = skipLimit(query);
@@ -726,16 +909,18 @@ export interface CsvExport {
 /**
  * One CSV row per assessment and form question (long format; each row carries its category's remark), identities masked per the setting; a cycle out of scope is 404.
  * Customer rows carry every answer, so they need `assessments.details`: asking for `kind=CUSTOMER` without it is 403, and an export without a kind is the self-assessments only.
+ * The self rows are the self-assessments the cycle uses (per operator and survey type, the latest submitted before its window closed) and any opened in it before they left the cycles.
  */
 export async function exportAssessmentsCsv(ctx: RequestContext, query: ExportQuery): Promise<CsvExport> {
   if (query.kind === 'CUSTOMER') assertTask(ctx, 'assessments.details');
   const kind = ctx.tasks.has('assessments.details') ? query.kind : 'SELF';
   const cycle = await cycleRef(ctx, query.cycleId);
-  const requested: FilterQuery<AssessmentDoc> = { cycleId: toId(query.cycleId) };
+  const requested: FilterQuery<AssessmentDoc> = {};
   if (query.acoId) requested.acoId = toId(query.acoId);
   if (kind) requested.kind = kind;
   if (query.status) requested.status = query.status;
-  const docs = await AssessmentModel.find(and<AssessmentDoc>(scopeFilter(ctx), HISTORY_FILTER, requested)).sort({ startedAt: 1 }).lean<AssessmentDoc[]>();
+  const ofCycle = await cycleMembership(cycle.id, { acoId: query.acoId, kind });
+  const docs = await AssessmentModel.find(and<AssessmentDoc>(scopeFilter(ctx), HISTORY_FILTER, requested, ofCycle)).sort({ startedAt: 1 }).lean<AssessmentDoc[]>();
   const rows = await toHistoryRows(ctx, docs);
 
   const forms = new Map<string, AssessmentForm>();
@@ -753,7 +938,7 @@ export async function exportAssessmentsCsv(ctx: RequestContext, query: ExportQue
     for (const line of detailAnswers(form, doc.answers, answerModeOf(doc))) {
       data.push([
         row.id,
-        row.cycle.code,
+        row.cycle?.code ?? cycle.code,
         row.operator.code,
         row.kind,
         row.surveyType,

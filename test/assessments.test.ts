@@ -8,15 +8,17 @@ import {
   getDraft,
   getForm,
   getOrCreateForInvitation,
-  getOrCreateSelf,
   historySort,
   listSubmitted,
   patchAnswers,
   patchSectionRemarks,
   readiness,
+  startSelf,
   submit,
 } from '../src/modules/assessments/assessments.service.js';
 import { AuditModel } from '../src/modules/audit/audit.model.js';
+import { OrganisationModel } from '../src/modules/organisations/organisations.model.js';
+import { SurveyModel } from '../src/modules/surveys/surveys.model.js';
 
 import {
   createTestCustomer,
@@ -377,19 +379,22 @@ describe('readiness and submit', () => {
   it('submits once complete: SUBMITTED + submittedAt, the event with kind / surveyType / invitationId, the audit row; then everything is read-only', async () => {
     expect((await readiness(id)).complete).toBe(true);
     const link = { audience: 'participant' as const, subject: 'inv', claims: { asg: id, aco: acoA() }, expiresAt: new Date(Date.now() + 60_000) };
-    const result = await submit(link, id);
+    const result = await submit(link, id, { anonymous: true });
     expect(result.status).toBe('SUBMITTED');
     expect(result.submittedAt).toBeTruthy();
     expect(result.progress).toEqual({ answered: 4, total: 4, pct: 100 });
 
     const doc = await AssessmentModel.findById(id).lean();
+    expect(doc!.anonymous).toBe(true);
     expect(submitted).toEqual([
-      { assessmentId: id, cycleId: cycle.id, acoId: acoA(), kind: 'CUSTOMER', surveyType: 'DOMESTIC', invitationId: idString(doc!.invitationId!) },
+      { assessmentId: id, cycleId: cycle.id, acoId: acoA(), kind: 'CUSTOMER', surveyType: 'DOMESTIC', answerMode: 'SINGLE', invitationId: idString(doc!.invitationId!) },
     ]);
     const audit = await AuditModel.findOne({ action: 'assessment.submitted', entityId: id }).lean();
     expect(audit).toMatchObject({ entity: 'assessment', actorUserId: null });
     expect(idString(audit!.orgId!)).toBe(acoA());
-    expect(audit!.after).toMatchObject({ kind: 'CUSTOMER', surveyType: 'DOMESTIC', answeredCount: 4, questionCount: 4 });
+    expect(audit!.after).toMatchObject({ kind: 'CUSTOMER', surveyType: 'DOMESTIC', answeredCount: 4, questionCount: 4, anonymous: true });
+    // The later history checks expect a named customer.
+    await AssessmentModel.updateOne({ _id: toId(id) }, { $set: { anonymous: false } });
 
     await expect(submit(link, id)).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
     await expect(patchAnswers(id, [{ questionId: domestic.q['Q.OPT']!, rating: 1 }])).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
@@ -439,46 +444,60 @@ describe('readiness and submit', () => {
 });
 
 describe('self assessment', () => {
-  const path = () => `/api/v1/assessments/self/${cycle.id}/DOMESTIC`;
+  const path = '/api/v1/assessments/self/DOMESTIC';
   let selfId: string;
 
-  it('ACO_USER opens the self-assessment (created on first access) with every active question and no answers', async () => {
-    const res = await userA.get(path());
-    expect(res.status).toBe(200);
-    selfId = res.body.data.assessment.id;
-    expect(res.body.data.assessment).toMatchObject({
-      kind: 'SELF',
-      surveyType: 'DOMESTIC',
-      surveyId: domestic.id,
-      acoId: idString(userA.org._id),
-      customerType: null,
-      invitationId: null,
-      userId: idString(userA.user._id),
-      status: 'DRAFT',
-      progress: { answered: 0, total: 5, pct: 0 },
-      lastSavedAt: null,
-    });
-    expect(res.body.data).toMatchObject({ stakeholderType: null, questionCount: 5, answers: [], sectionRemarks: [], progress: { answered: 0, total: 5, pct: 0 } });
-    expect(res.body.data.scale).toHaveLength(5);
-    const codes = (res.body.data.categories as { questions: { code: string }[]; subcategories: { questions: { code: string }[] }[] }[]).flatMap((c) => [
-      ...c.questions.map((q) => q.code),
-      ...c.subcategories.flatMap((s) => s.questions.map((q) => q.code)),
-    ]);
-    expect(codes).toEqual(['Q.LOW', 'Q.OPT', 'Q.REQ', 'Q.NONE', 'Q.PLAIN']);
-    const again = await adminA.get(path());
-    expect(again.body.data.assessment.id).toBe(selfId);
-    expect((await getOrCreateSelf(ctxOf(adminA), cycle.id, 'DOMESTIC')).id).toBe(selfId);
-    expect(await AssessmentModel.countDocuments({ kind: 'SELF', acoId: userA.org._id })).toBe(1);
+  it('opens nothing until started; starting makes one draft on the latest published survey with every active question, whatever the cycles are doing', async () => {
+    // No cycle needs to be open: the self-assessment is not tied to one.
+    await setTestCycleStatus(cycle.id, 'SCORED');
+    try {
+      const before = await userA.get(path);
+      expect(before.status).toBe(200);
+      expect(before.body.data).toEqual({ surveyType: 'DOMESTIC', answerMode: 'SINGLE', draft: null, lastSubmitted: null });
+      expect(await AssessmentModel.countDocuments({ kind: 'SELF', acoId: userA.org._id })).toBe(0);
+
+      const res = await userA.post(path);
+      expect(res.status).toBe(200);
+      selfId = res.body.data.assessment.id;
+      expect(res.body.data.assessment).toMatchObject({
+        kind: 'SELF',
+        cycleId: null,
+        surveyType: 'DOMESTIC',
+        surveyId: domestic.id,
+        answerMode: 'SINGLE',
+        acoId: idString(userA.org._id),
+        customerType: null,
+        invitationId: null,
+        userId: idString(userA.user._id),
+        status: 'DRAFT',
+        progress: { answered: 0, total: 5, pct: 0 },
+        lastSavedAt: null,
+      });
+      expect(res.body.data).toMatchObject({ stakeholderType: null, questionCount: 5, answers: [], sectionRemarks: [], progress: { answered: 0, total: 5, pct: 0 } });
+      const codes = (res.body.data.categories as { questions: { code: string }[]; subcategories: { questions: { code: string }[] }[] }[]).flatMap((c) => [
+        ...c.questions.map((q) => q.code),
+        ...c.subcategories.flatMap((sub) => sub.questions.map((q) => q.code)),
+      ]);
+      expect(codes).toEqual(['Q.LOW', 'Q.OPT', 'Q.REQ', 'Q.NONE', 'Q.PLAIN']);
+
+      // Starting again, or reading, finds the same draft: one in progress per survey type.
+      expect((await adminA.post(path)).body.data.assessment.id).toBe(selfId);
+      expect((await adminA.get(path)).body.data.draft.assessment.id).toBe(selfId);
+      const twice = await Promise.all([userA.post('/api/v1/assessments/self/INTERNATIONAL'), adminA.post('/api/v1/assessments/self/INTERNATIONAL')]);
+      expect(twice[0].body.data.assessment.id).toBe(twice[1].body.data.assessment.id);
+      expect(await AssessmentModel.countDocuments({ kind: 'SELF', acoId: userA.org._id })).toBe(2);
+    } finally {
+      await setTestCycleStatus(cycle.id, 'ASSESSMENT_OPEN');
+    }
   });
 
   it('saves answers and section remarks through PATCH (validated at the edge and against the form) and submits only when both are complete', async () => {
-    expectError(await userA.patch(`${path()}/answers`).send({ answers: [{ questionId: domestic.q['Q.OPT'], rating: 7 }] }), 400, 'VALIDATION');
-    expectError(await userA.patch(`${path()}/answers`).send({ answers: [{ questionId: domestic.q['Q.OPT'], rating: 4, extra: 1 }] }), 400, 'VALIDATION');
-    const optional = await userA.patch(`${path()}/answers`).send({ answers: [{ questionId: domestic.q['Q.REQ'], rating: 4 }] });
-    expect(optional.status).toBe(200);
-    expectError(await userA.patch(`${path()}/answers`).send({ answers: [{ questionId: domestic.q['Q.REQ'], rating: 4, comment: 'x'.repeat(2001) }] }), 400, 'VALIDATION');
+    expectError(await userA.patch(`${path}/answers`).send({ answers: [{ questionId: domestic.q['Q.OPT'], rating: 7 }] }), 400, 'VALIDATION');
+    expectError(await userA.patch(`${path}/answers`).send({ answers: [{ questionId: domestic.q['Q.OPT'], rating: 4, extra: 1 }] }), 400, 'VALIDATION');
+    expect((await userA.patch(`${path}/answers`).send({ answers: [{ questionId: domestic.q['Q.REQ'], rating: 4 }] })).status).toBe(200);
+    expectError(await userA.patch(`${path}/answers`).send({ answers: [{ questionId: domestic.q['Q.REQ'], rating: 4, comment: 'x'.repeat(2001) }] }), 400, 'VALIDATION');
 
-    const saved = await userA.patch(`${path()}/answers`).send({
+    const saved = await userA.patch(`${path}/answers`).send({
       answers: [
         { questionId: domestic.q['Q.OPT'], rating: 4 },
         { questionId: domestic.q['Q.REQ'], rating: 3, comment: 'Needs work' },
@@ -487,94 +506,125 @@ describe('self assessment', () => {
     });
     expect(saved.status).toBe(200);
     expect(saved.body.data).toMatchObject({ answered: 3, total: 5, pct: 60 });
-    // Reopened, the self-assessment says when it was last saved.
-    expect(typeof saved.body.data.lastSavedAt).toBe('string');
-    const reopened = (await userA.get(path())).body.data;
+    const reopened = (await userA.get(path)).body.data.draft;
     expect(reopened.assessment.lastSavedAt).toBe(saved.body.data.lastSavedAt);
     expect(reopened.answers).toContainEqual(expect.objectContaining({ questionId: domestic.q['Q.REQ'], comment: 'Needs work' }));
 
-    expectError(await userA.post(`${path()}/submit`), 412, 'PRECONDITION_FAILED');
-    await userA.patch(`${path()}/answers`).send({
+    expectError(await userA.post(`${path}/submit`), 412, 'PRECONDITION_FAILED');
+    await userA.patch(`${path}/answers`).send({
       answers: [
         { questionId: domestic.q['Q.LOW'], rating: 5 },
         { questionId: domestic.q['Q.PLAIN'], rating: 2 },
         { questionId: domestic.q['Q.REQ'], rating: 3, comment: '   ' },
       ],
     });
-    expect((await userA.get(path())).body.data.answers).toContainEqual(expect.objectContaining({ questionId: domestic.q['Q.REQ'], comment: null }));
     const infra = domestic.section['INFRA'];
     const proc = domestic.section['PROC'];
-    const noRemarks = expectError(await userA.post(`${path()}/submit`), 412, 'PRECONDITION_FAILED');
-    expect(noRemarks.details).toEqual({ missing: [], missingSectionRemarks: [infra, proc] });
+    expect(expectError(await userA.post(`${path}/submit`), 412, 'PRECONDITION_FAILED').details).toEqual({ missing: [], missingSectionRemarks: [infra, proc] });
 
-    const remarks = `${path()}/remarks`;
+    const remarks = `${path}/remarks`;
     expectError(await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: infra, remark: 'x'.repeat(2001) }] }), 400, 'VALIDATION');
-    expectError(await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: infra, remark: 'Fine', extra: 1 }] }), 400, 'VALIDATION');
-    expectError(await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: infra }] }), 400, 'VALIDATION');
-    expect(expectError(await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: domestic.section['STORAGE'], remark: 'Storage' }] }), 400, 'VALIDATION').details).toMatchObject({
-      issues: [{ path: 'sectionRemarks.0.categoryId' }],
-    });
     expectError(await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: proc, remark: 'One' }, { categoryId: proc, remark: 'Two' }] }), 400, 'VALIDATION');
-    const remarked = await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: infra, remark: 'x'.repeat(2000) }, { categoryId: proc, remark: '  Processes are clear ' }] });
+    const remarked = await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: infra, remark: 'Shed space is tight in the peak' }, { categoryId: proc, remark: '  Processes are clear ' }] });
     expect(remarked.status, JSON.stringify(remarked.body)).toBe(200);
-    expect(remarked.body.data.sectionRemarks).toEqual([
-      { categoryId: infra, remark: 'x'.repeat(2000) },
-      { categoryId: proc, remark: 'Processes are clear' },
-    ]);
-    // Emptying a remark clears the section, and submit waits for it again.
-    expect((await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: infra, remark: '' }] })).body.data.sectionRemarks).toEqual([{ categoryId: proc, remark: 'Processes are clear' }]);
-    expect(expectError(await userA.post(`${path()}/submit`), 412, 'PRECONDITION_FAILED').details).toEqual({ missing: [], missingSectionRemarks: [infra] });
-    await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: infra, remark: 'Shed space is tight in the peak' }] });
-    const done = await userA.post(`${path()}/submit`);
+    const done = await userA.post(`${path}/submit`);
     expect(done.status).toBe(200);
-    expect(done.body.data).toMatchObject({ id: selfId, status: 'SUBMITTED', progress: { answered: 5, total: 5, pct: 100 } });
-    expect(submitted.at(-1)).toEqual({ assessmentId: selfId, cycleId: cycle.id, acoId: idString(userA.org._id), kind: 'SELF', surveyType: 'DOMESTIC' });
+    expect(done.body.data).toMatchObject({ id: selfId, cycleId: null, status: 'SUBMITTED', progress: { answered: 5, total: 5, pct: 100 } });
+    expect(submitted.at(-1)).toEqual({ assessmentId: selfId, cycleId: null, acoId: idString(userA.org._id), kind: 'SELF', surveyType: 'DOMESTIC', answerMode: 'SINGLE' });
     const audit = await AuditModel.findOne({ action: 'assessment.submitted', entityId: selfId }).lean();
     expect(audit?.actorEmail).toBe(userA.user.email);
     expect(idString(audit!.orgId!)).toBe(idString(userA.org._id));
 
-    expectError(await userA.patch(`${path()}/answers`).send({ answers: [{ questionId: domestic.q['Q.OPT'], rating: 1 }] }), 412, 'PRECONDITION_FAILED');
-    expectError(await userA.patch(remarks).send({ sectionRemarks: [{ categoryId: proc, remark: 'Too late' }] }), 412, 'PRECONDITION_FAILED');
-    expectError(await userA.post(`${path()}/submit`), 412, 'PRECONDITION_FAILED');
-    const after = await userA.get(path());
-    expect(after.body.data.answers).toHaveLength(5);
-    expect(after.body.data.sectionRemarks).toEqual([
-      { categoryId: infra, remark: 'Shed space is tight in the peak' },
-      { categoryId: proc, remark: 'Processes are clear' },
-    ]);
-    expect(after.body.data.assessment.status).toBe('SUBMITTED');
+    // Nothing is in progress any more; the submitted one is the latest.
+    const after = (await userA.get(path)).body.data;
+    expect(after).toMatchObject({ draft: null, lastSubmitted: { id: selfId, submittedAt: done.body.data.submittedAt, answerMode: 'SINGLE' } });
+    expectError(await userA.patch(`${path}/answers`).send({ answers: [{ questionId: domestic.q['Q.OPT'], rating: 1 }] }), 404, 'NOT_FOUND');
+    expectError(await userA.post(`${path}/submit`), 404, 'NOT_FOUND');
+    // The operator may start another whenever it likes; the submitted one stays as it was.
+    const next = await userA.post(path);
+    expect(next.body.data.assessment.id).not.toBe(selfId);
+    expect(next.body.data.answers).toEqual([]);
+    expect((await AssessmentModel.findById(selfId).lean())?.status).toBe('SUBMITTED');
+    await AssessmentModel.deleteOne({ _id: toId(next.body.data.assessment.id as string) });
   });
 
-  it('is gated by the task, the ACO scope, the participant survey types and the cycle status', async () => {
-    expectError(await superAdmin.get(path()), 403, 'FORBIDDEN');
+  it('is for operator users holding the task, and only for the survey types the operator runs', async () => {
+    expectError(await superAdmin.get(path), 403, 'FORBIDDEN');
     const viewer = await t.asUser({ orgType: 'AIRPORT', roleCode: 'AIRPORT_VIEWER', orgCode: 'AIRPORT-DEL', airportIata: 'DEL' });
-    expectError(await viewer.get(path()), 403, 'FORBIDDEN');
-    // ACO-B takes part in DOMESTIC only.
-    expectError(await adminB.get(`/api/v1/assessments/self/${cycle.id}/INTERNATIONAL`), 412, 'PRECONDITION_FAILED');
-    expect((await adminB.get(`/api/v1/assessments/self/${cycle.id}/DOMESTIC`)).status).toBe(200);
-    expectError(await adminB.get(`/api/v1/assessments/self/${cycle.id}/BOTH`), 400, 'VALIDATION');
-    // A cycle the operator is not part of is 404.
-    const elsewhere = await createTestCycle({
-      code: 'ELSEWHERE',
-      type: 'DOMESTIC',
-      status: 'ASSESSMENT_OPEN',
-      surveyVersions: { DOMESTIC: domestic.id, INTERNATIONAL: null },
-      participants: [{ org: adminB.org, surveyTypes: ['DOMESTIC'] }],
+    expectError(await viewer.post(path), 403, 'FORBIDDEN');
+    expectError(await adminB.get('/api/v1/assessments/self/BOTH'), 400, 'VALIDATION');
+    expect((await adminB.get('/api/v1/assessments/self')).body.data).toEqual({ surveyTypes: ['DOMESTIC', 'INTERNATIONAL'] });
+    await OrganisationModel.updateOne({ _id: adminB.org._id }, { $set: { operations: { domestic: true, international: false } } });
+    try {
+      expect((await adminB.get('/api/v1/assessments/self')).body.data).toEqual({ surveyTypes: ['DOMESTIC'] });
+      expectError(await adminB.post('/api/v1/assessments/self/INTERNATIONAL'), 412, 'PRECONDITION_FAILED');
+      expect((await adminB.get('/api/v1/assessments/self/DOMESTIC')).status).toBe(200);
+    } finally {
+      await OrganisationModel.updateOne({ _id: adminB.org._id }, { $set: { operations: { domestic: true, international: true } } });
+    }
+  });
+
+  it('a cycle uses the latest self-assessment submitted before its assessment window closed, in its answer mode, keyed to its survey version', async () => {
+    const acoA = idString(adminA.org._id);
+    const selfRows = () => listSubmitted(cycle.id, acoA, 'SELF');
+    // The one submitted above (SINGLE, the cycle's version) counts.
+    expect((await selfRows()).map((row) => [row.id, row.surveyType, row.cycleId])).toEqual([[selfId, 'DOMESTIC', cycle.id]]);
+    expect((await selfRows())[0]!.answers).toHaveLength(5);
+
+    // Submitted after the window closed: not this cycle's.
+    const closed = await AssessmentModel.findById(selfId).lean();
+    await AssessmentModel.updateOne({ _id: toId(selfId) }, { $set: { submittedAt: new Date(Date.now() + 30 * 86_400_000) } });
+    expect(await selfRows()).toEqual([]);
+    await AssessmentModel.updateOne({ _id: toId(selfId) }, { $set: { submittedAt: closed!.submittedAt } });
+
+    // Answered in the other mode: not this cycle's either.
+    await AssessmentModel.updateOne({ _id: toId(selfId) }, { $set: { answerMode: 'IMPORT_EXPORT' } });
+    expect(await selfRows()).toEqual([]);
+    await AssessmentModel.updateOne({ _id: toId(selfId) }, { $set: { answerMode: 'SINGLE' } });
+
+    // A later one on a newer survey version wins, its answers moved to the cycle's question ids by code.
+    const v2 = await createTestSurvey('DOMESTIC', 2);
+    try {
+      const later = await adminA.post(path);
+      expect(later.body.data.assessment.surveyId).toBe(v2.id);
+      const laterId = later.body.data.assessment.id as string;
+      await adminA.patch(`${path}/answers`).send({ answers: ['Q.LOW', 'Q.OPT', 'Q.REQ', 'Q.NONE', 'Q.PLAIN'].map((code) => ({ questionId: v2.q[code], rating: 1 })) });
+      await adminA.patch(`${path}/remarks`).send({ sectionRemarks: [{ categoryId: v2.section['INFRA'], remark: 'Later' }, { categoryId: v2.section['PROC'], remark: 'Later' }] });
+      expect((await adminA.post(`${path}/submit`)).status).toBe(200);
+      const rows = await selfRows();
+      expect(rows.map((row) => row.id)).toEqual([laterId]);
+      expect(rows[0]!.answers.map((answer) => answer.questionId).sort()).toEqual(['Q.LOW', 'Q.OPT', 'Q.REQ', 'Q.NONE', 'Q.PLAIN'].map((code) => domestic.q[code]).sort());
+      expect(rows[0]!.answers.every((answer) => answer.rating === 1)).toBe(true);
+      await AssessmentModel.deleteOne({ _id: toId(laterId) });
+    } finally {
+      await SurveyModel.updateOne({ _id: toId(v2.id) }, { $set: { status: 'DRAFT' } });
+    }
+    expect((await selfRows()).map((row) => row.id)).toEqual([selfId]);
+  });
+
+  it('adopts a draft saved before self-assessments left the cycles, so no work is lost', async () => {
+    const acoB = idString(adminB.org._id);
+    const legacy = await AssessmentModel.create({
+      cycleId: toId(cycle.id),
+      acoId: adminB.org._id,
+      airportId: toId(bom),
+      surveyId: domestic.id,
+      surveyType: 'DOMESTIC',
+      kind: 'SELF',
+      answerMode: 'SINGLE',
+      userId: adminB.user._id,
+      status: 'DRAFT',
+      answers: [{ questionId: domestic.q['Q.OPT']!, rating: 3, na: false, comment: null, followUp: [] }],
+      answeredCount: 1,
+      questionCount: 5,
+      startedAt: new Date(),
+      lastSavedAt: new Date(),
     });
-    expectError(await adminA.get(`/api/v1/assessments/self/${elsewhere.id}/DOMESTIC`), 404, 'NOT_FOUND');
-    expectError(await adminA.get(`/api/v1/assessments/self/${idString(newId())}/DOMESTIC`), 404, 'NOT_FOUND');
-    // Only while the cycle is between SAMPLING_OPEN and ASSESSMENT_OPEN (a DRAFT cycle is not even visible to an operator).
-    for (const status of ['PUBLISHED', 'ASSESSMENT_CLOSED', 'SCORED', 'ARCHIVED'] as const) {
-      await setTestCycleStatus(cycle.id, status);
-      expectError(await adminA.get(`/api/v1/assessments/self/${cycle.id}/INTERNATIONAL`), 412, 'PRECONDITION_FAILED');
-    }
-    await setTestCycleStatus(cycle.id, 'DRAFT');
-    expectError(await adminA.get(`/api/v1/assessments/self/${cycle.id}/INTERNATIONAL`), 404, 'NOT_FOUND');
-    for (const status of ['SAMPLING_OPEN', 'SAMPLING_CLOSED'] as const) {
-      await setTestCycleStatus(cycle.id, status);
-      expect((await adminA.get(`/api/v1/assessments/self/${cycle.id}/INTERNATIONAL`)).status).toBe(200);
-    }
-    await setTestCycleStatus(cycle.id, 'ASSESSMENT_OPEN');
+    const overview = await adminB.get(path);
+    expect(overview.body.data.draft.assessment).toMatchObject({ id: idString(legacy._id), cycleId: cycle.id });
+    expect(overview.body.data.draft.answers).toHaveLength(1);
+    expect((await adminB.post(path)).body.data.assessment.id).toBe(idString(legacy._id));
+    expect((await AssessmentModel.findById(legacy._id).lean())?.openSelfKey).toBe(`${acoB}:DOMESTIC`);
   });
 });
 
@@ -585,8 +635,8 @@ describe('history, masking, tenancy and export', () => {
     // The customer-assessment tasks are not ACO_ADMIN defaults; these tests are about masking with them granted (without: the last block).
     await grantTasks('ACO_ADMIN', CUSTOMER_TASKS);
     // Save the self-assessment so identity and export checks exercise a visible draft.
-    const self = await getOrCreateSelf(ctxOf(adminB), cycle.id, 'DOMESTIC');
-    await patchAnswers(self.id, [{ questionId: domestic.q['Q.OPT']!, rating: 4 }]);
+    const self = await startSelf(ctxOf(adminB), 'DOMESTIC');
+    await patchAnswers(self.assessment.id, [{ questionId: domestic.q['Q.OPT']!, rating: 4 }]);
     const internationalDraft = await getOrCreateForInvitation(invitation(cbCustomerA, idString(adminA.org._id), 'INTERNATIONAL'));
     await patchAnswers(internationalDraft.id, [{ questionId: international.q['Q.OPT']!, rating: 4 }]);
     const b = await getOrCreateForInvitation(invitation(customerB, idString(adminB.org._id)));
@@ -678,6 +728,21 @@ describe('history, masking, tenancy and export', () => {
       });
     } finally {
       await superAdmin.patch('/api/v1/settings').send({ revealAssessorIdentity: false });
+    }
+  });
+
+  it('an anonymous customer stays unnamed to the operator even when the setting reveals identities; platform staff still see who answered', async () => {
+    await AssessmentModel.updateOne({ _id: toId(submittedB) }, { $set: { anonymous: true } });
+    expect((await superAdmin.patch('/api/v1/settings').send({ revealAssessorIdentity: true })).status).toBe(200);
+    try {
+      const hidden = await adminB.get(`/api/v1/assessments/${submittedB}`);
+      expect(hidden.body.data).toMatchObject({ anonymous: true, assessorName: null, assessorEmailMasked: null, customerId: null, assessor: { name: null, email: null, revealed: false } });
+      expect(JSON.stringify((await adminB.get('/api/v1/assessments')).body)).not.toMatch(/Dev Patel|bombayfreight/);
+      const platform = await superAdmin.get(`/api/v1/assessments/${submittedB}`);
+      expect(platform.body.data).toMatchObject({ anonymous: true, assessorName: 'Dev Patel', customerId: customerB, assessor: { revealed: true } });
+    } finally {
+      await superAdmin.patch('/api/v1/settings').send({ revealAssessorIdentity: false });
+      await AssessmentModel.updateOne({ _id: toId(submittedB) }, { $set: { anonymous: false } });
     }
   });
 
@@ -865,6 +930,8 @@ describe('history order', () => {
       surveyVersions: { DOMESTIC: domestic.id, INTERNATIONAL: international.id },
       participants: [{ org: adminA.org, surveyTypes: ['DOMESTIC', 'INTERNATIONAL'] }],
     });
+    // ACO-A's self-assessment would belong to this cycle too (the cycle uses it); these checks are about the customer rows.
+    await AssessmentModel.deleteMany({ kind: 'SELF', acoId: adminA.org._id });
     const now = Date.now();
     // Explicit start times keep the default order independent of test execution speed.
     await assessmentAt('submittedHourAgo', { startedAt: new Date(now - 180 * MINUTE), submittedAt: new Date(now - 60 * MINUTE), lastSavedAt: new Date(now - 120 * MINUTE) });

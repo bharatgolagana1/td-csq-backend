@@ -12,7 +12,7 @@ import { CustomerModel } from '../src/modules/customers/customers.model.js';
 import { CycleModel } from '../src/modules/cycles/cycles.model.js';
 import type { CycleStatus, CycleType } from '../src/modules/cycles/domain/types.js';
 import { createParticipants, planParticipants } from '../src/modules/cycles/participants.service.js';
-import type { CustomerType } from '../src/modules/invitations/invitations.model.js';
+import { InvitationModel, type CustomerType, type InvitationDoc } from '../src/modules/invitations/invitations.model.js';
 import { NotificationModel, type NotificationDoc } from '../src/modules/notifications/notifications.model.js';
 import type { OrganisationDoc } from '../src/modules/organisations/organisations.model.js';
 import { createSurveyFromDefinition, getSurveyTree, type QuestionDefinition } from '../src/modules/surveys/surveys.service.js';
@@ -166,8 +166,14 @@ export function sampleOf(customerId: string, surveyType: SurveyType): { sampleId
 
 const LINK = /\/assess\/([A-Za-z0-9_-]{43})/;
 
+/** E-mails of a link: a customer's surveys of a cycle share one link, so the invitation, reminder and code e-mails serve both. */
+const LINK_TEMPLATES = ['assessment-invitation', 'assessment-reminder', 'assessment-otp'];
+
 export async function mailsFor(invitationId: string, template?: string): Promise<NotificationDoc[]> {
-  return NotificationModel.find({ 'refs.invitationId': toId(invitationId), ...(template ? { template } : {}) })
+  const invitation = await InvitationModel.findById(toId(invitationId)).lean<InvitationDoc>();
+  const byLink = invitation !== null && template !== undefined && LINK_TEMPLATES.includes(template);
+  const filter = byLink ? { 'refs.cycleId': invitation.cycleId, 'refs.customerId': invitation.customerId } : { 'refs.invitationId': toId(invitationId) };
+  return NotificationModel.find({ ...filter, ...(template ? { template } : {}) })
     .sort({ createdAt: 1, _id: 1 })
     .lean<NotificationDoc[]>();
 }

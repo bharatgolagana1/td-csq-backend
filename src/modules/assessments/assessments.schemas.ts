@@ -36,7 +36,8 @@ export type SectionRemarkDto = z.infer<typeof sectionRemarkResponse>;
 /** What every path returns about an assessment (no answers, no identity). */
 export const assessmentResponse = z.object({
   id: z.string(),
-  cycleId: z.string(),
+  /** Null on a self-assessment, which belongs to no cycle (one opened before that rule names its cycle). */
+  cycleId: z.string().nullable(),
   acoId: z.string(),
   airportId: z.string(),
   surveyId: z.string(),
@@ -179,12 +180,27 @@ export type ReadinessDto = z.infer<typeof readinessResponse>;
 
 // --- self assessment --------------------------------------------------------
 
-export const selfParams = z.object({ cycleId: idSchema, surveyType: z.enum(SURVEY_TYPES) });
+export const selfParams = z.object({ surveyType: z.enum(SURVEY_TYPES) });
 export type SelfParams = z.infer<typeof selfParams>;
 
-/** `GET /assessments/self/:cycleId/:surveyType`: the form, the saved answers and section remarks in one payload. */
+/** The self-assessment in progress: the form, the saved answers and section remarks in one payload. */
 export const selfAssessmentResponse = assessmentFormResponse.extend({ answers: z.array(answerResponse), sectionRemarks: z.array(sectionRemarkResponse) });
 export type SelfAssessmentDto = z.infer<typeof selfAssessmentResponse>;
+
+/** `GET /assessments/self`: the survey types the operator self-assesses (its operations). */
+export const selfTypesResponse = z.object({ surveyTypes: z.array(z.enum(SURVEY_TYPES)) });
+export type SelfTypesDto = z.infer<typeof selfTypesResponse>;
+
+/** `GET /assessments/self/:surveyType`: the draft in progress, if any, and the latest submitted self-assessment. */
+export const selfOverviewResponse = z.object({
+  surveyType: z.enum(SURVEY_TYPES),
+  /** The answer mode a new one would take (the operator's latest cycle's): a cycle only uses a self-assessment answered its way. */
+  answerMode: z.enum(ANSWER_MODES),
+  draft: selfAssessmentResponse.nullable(),
+  /** Each cycle uses the latest submitted before its assessment window closes, in the cycle's answer mode. */
+  lastSubmitted: z.object({ id: z.string(), submittedAt: z.string(), answerMode: z.enum(ANSWER_MODES) }).nullable(),
+});
+export type SelfOverviewDto = z.infer<typeof selfOverviewResponse>;
 
 // --- signed-in history ------------------------------------------------------
 
@@ -200,7 +216,8 @@ const assessorResponse = z.object({
 
 export const historyRowResponse = z.object({
   id: z.string(),
-  cycle: cycleSummary,
+  /** Null on a self-assessment, which belongs to no cycle. */
+  cycle: cycleSummary.nullable(),
   operator: operatorSummary,
   kind: z.enum(ASSESSMENT_KINDS),
   surveyType: z.enum(SURVEY_TYPES),
@@ -211,6 +228,8 @@ export const historyRowResponse = z.object({
   assessorName: z.string().nullable(),
   assessorEmailMasked: z.string().nullable(),
   assessor: assessorResponse,
+  /** The customer chose "Submit anonymously": only platform staff see who answered. */
+  anonymous: z.boolean(),
   status: z.enum(ASSESSMENT_STATUSES),
   progress: progressResponse,
   startedAt: z.string(),

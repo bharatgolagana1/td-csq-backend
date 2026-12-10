@@ -56,7 +56,13 @@ export interface StoredSectionRemark {
 
 export interface AssessmentDoc {
   _id: Types.ObjectId;
-  cycleId: Types.ObjectId;
+  /**
+   * The cycle a CUSTOMER assessment belongs to. A SELF assessment is not tied
+   * to a cycle (null): operators submit one whenever they like, and each cycle
+   * uses the latest submitted before its assessment window closed. SELF
+   * assessments made before that rule carry the cycle they were opened in.
+   */
+  cycleId: Types.ObjectId | null;
   acoId: Types.ObjectId;
   airportId: Types.ObjectId;
   /** The survey version pinned by the cycle for `surveyType`; immutable once published. */
@@ -82,6 +88,17 @@ export interface AssessmentDoc {
   startedAt: Date;
   lastSavedAt: Date | null;
   submittedAt: Date | null;
+  /**
+   * A customer who chose "Submit anonymously": operators and airports never see who
+   * answered, whatever `settings.revealAssessorIdentity` says; platform staff
+   * still do. Always false on a SELF assessment. Absent on older documents.
+   */
+  anonymous?: boolean;
+  /**
+   * `${acoId}:${surveyType}` on the operator's one SELF draft in progress per
+   * survey type (unique), removed on submit. Absent everywhere else.
+   */
+  openSelfKey?: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -108,7 +125,7 @@ const sectionRemarkSchema = new Schema<StoredSectionRemark>(
 
 const schema = new Schema<AssessmentDoc>(
   {
-    cycleId: { type: Schema.Types.ObjectId, ref: 'Cycle', required: true },
+    cycleId: { type: Schema.Types.ObjectId, ref: 'Cycle', default: null },
     acoId: { type: Schema.Types.ObjectId, ref: 'Organisation', required: true },
     airportId: { type: Schema.Types.ObjectId, ref: 'Airport', required: true },
     surveyId: { type: String, required: true },
@@ -129,6 +146,8 @@ const schema = new Schema<AssessmentDoc>(
     startedAt: { type: Date, required: true },
     lastSavedAt: { type: Date, default: null },
     submittedAt: { type: Date, default: null },
+    anonymous: { type: Boolean, default: false },
+    openSelfKey: { type: String, default: undefined },
   },
   { timestamps: true, collection: 'assessments' },
 );
@@ -137,7 +156,12 @@ schema.index({ cycleId: 1, acoId: 1, kind: 1 });
 schema.index({ airportId: 1, cycleId: 1 });
 // One assessment per invitation (null = SELF, which the partial filter leaves out).
 schema.index({ invitationId: 1 }, { unique: true, partialFilterExpression: { invitationId: { $type: 'objectId' } } });
-// One SELF assessment per operator, cycle and survey type.
-schema.index({ cycleId: 1, acoId: 1, surveyType: 1, kind: 1 }, { unique: true, partialFilterExpression: { kind: 'SELF' } });
+// One SELF draft in progress per operator and survey type; any number submitted.
+schema.index({ openSelfKey: 1 }, { unique: true, partialFilterExpression: { openSelfKey: { $type: 'string' } } });
+// The self-assessment a cycle uses: the operator's latest submitted one of the type.
+schema.index({ acoId: 1, surveyType: 1, kind: 1, status: 1, submittedAt: -1 });
+
+/** The unique index of the one-SELF-per-cycle rule, dropped at boot (`migrateSelfAssessmentIndex`). */
+export const LEGACY_SELF_INDEX_KEY = ['cycleId', 'acoId', 'surveyType', 'kind'] as const;
 
 export const AssessmentModel = model<AssessmentDoc>('Assessment', schema);
