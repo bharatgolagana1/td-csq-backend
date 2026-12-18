@@ -8,7 +8,8 @@ import { logger } from '../../core/logger.js';
 import { pageOf, parsePageSort, searchFilter, skipLimit, type Page } from '../../core/pagination.js';
 import { audit } from '../audit/audit.service.js';
 
-import { NotificationModel, type NotificationDoc, type NotificationRefs } from './notifications.model.js';
+import { addInboxItems, INBOX_TEMPLATES, inboxLink } from './inbox.service.js';
+import { NotificationModel, SUPPRESSING_DELIVERY, type NotificationDoc, type NotificationRefs } from './notifications.model.js';
 import type { NotificationDto, NotificationListQuery } from './notifications.schemas.js';
 import type { Transport } from './notifications.transport.js';
 import { renderTemplate, type TemplateCommon, type TemplateName, type TemplateVars } from './templates/index.js';
@@ -71,6 +72,11 @@ function toDto(doc: NotificationDoc): NotificationDto {
     status: doc.status,
     error: doc.error,
     sentAt: doc.sentAt?.toISOString() ?? null,
+    delivery: {
+      status: doc.delivery?.status ?? null,
+      at: doc.delivery?.at?.toISOString() ?? null,
+      detail: doc.delivery?.detail ?? null,
+    },
     resendOf: doc.resendOf ? idString(doc.resendOf) : null,
     createdAt: doc.createdAt.toISOString(),
   };
@@ -100,14 +106,38 @@ function outboxDto(doc: NotificationDoc): NotificationDto {
   return { ...dto, subject: mask(dto.subject), body: mask(dto.body), vars };
 }
 
-/** Delivers a QUEUED row and records SENT or FAILED. Delivery failures never throw. */
+/**
+ * The reason not to e-mail an address: an earlier e-mail to it bounced for
+ * good or was marked as spam (as Amazon SES reported). Null when it may be mailed.
+ */
+async function suppressionOf(to: string): Promise<string | null> {
+  const earlier = await NotificationModel.findOne({ to, 'delivery.status': { $in: [...SUPPRESSING_DELIVERY] } }, { delivery: 1 })
+    .sort({ 'delivery.at': -1 })
+    .lean<Pick<NotificationDoc, 'delivery'>>();
+  if (!earlier) return null;
+  return earlier.delivery?.status === 'COMPLAINED' ? 'Not sent: the recipient marked an earlier e-mail as spam' : 'Not sent: an earlier e-mail to this address bounced';
+}
+
+/**
+ * Delivers a QUEUED row and records SENT or FAILED (SUPPRESSED, without
+ * trying, when the address bounced or complained before). Delivery failures
+ * never throw.
+ */
 async function deliver(doc: NotificationDoc): Promise<NotificationDoc> {
   const { transport, from } = requireConfig();
+  if (doc.channel === 'EMAIL') {
+    const suppressed = await suppressionOf(doc.to);
+    if (suppressed) {
+      logger.warn({ notificationId: idString(doc._id), to: doc.to }, 'E-mail suppressed');
+      const row = await NotificationModel.findByIdAndUpdate(doc._id, { $set: { status: 'SUPPRESSED', error: suppressed } }, { new: true }).lean<NotificationDoc>();
+      return row ?? doc;
+    }
+  }
   try {
-    await transport.deliver({ from, to: doc.to, subject: doc.subject, text: doc.body, html: doc.html });
+    const receipt = await transport.deliver({ from, to: doc.to, subject: doc.subject, text: doc.body, html: doc.html, notificationId: idString(doc._id) });
     const sent = await NotificationModel.findByIdAndUpdate(
       doc._id,
-      { $set: { status: 'SENT', sentAt: new Date(), error: null } },
+      { $set: { status: 'SENT', sentAt: new Date(), error: null, providerMessageId: receipt ? receipt.providerMessageId : null } },
       { new: true },
     ).lean<NotificationDoc>();
     return sent ?? doc;
@@ -143,7 +173,14 @@ export async function send<T extends TemplateName>(input: SendInput<T>): Promise
     refs: refsToIds(input.refs),
     status: 'QUEUED',
   });
-  return toDto(await deliver(created.toObject()));
+  const row = created.toObject();
+  // A signed-in user also gets it in the app, whether or not the e-mail arrives.
+  if (row.refs.userId && INBOX_TEMPLATES.has(input.template)) {
+    await addInboxItems([
+      { userId: row.refs.userId, orgId: row.refs.acoId, kind: input.template, title: rendered.subject, link: inboxLink(input.template, row.refs, input.vars as Record<string, unknown>, webUrl) },
+    ]);
+  }
+  return toDto(await deliver(row));
 }
 
 function scopeFilter(ctx: RequestContext): FilterQuery<NotificationDoc> {
@@ -167,6 +204,7 @@ export async function listNotifications(ctx: RequestContext, query: Notification
   if (query.userId) requested['refs.userId'] = toId(query.userId);
   if (query.template) requested.template = query.template;
   if (query.status) requested.status = query.status;
+  if (query.delivery) requested['delivery.status'] = query.delivery === 'NONE' ? null : query.delivery;
   // and() keeps the scope filter authoritative even when the caller passes acoId.
   const filter = and<NotificationDoc>(scopeFilter(ctx), searchFilter<NotificationDoc>(query.q, ['to', 'subject']), requested);
   const sort = parsePageSort(query.sort, SORTABLE, '-createdAt');

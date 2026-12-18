@@ -10,6 +10,7 @@ import { once } from '../../core/scheduler.js';
 import { audit } from '../audit/audit.service.js';
 import { listActiveUserIdsInOrg, listMembershipsForUsers } from '../identity/memberships.service.js';
 import { findUserById } from '../identity/users.service.js';
+import { addInboxItems, type NewInboxItem } from '../notifications/inbox.service.js';
 import { send } from '../notifications/notifications.service.js';
 import type { OrganisationDoc } from '../organisations/organisations.model.js';
 import { findOrganisationsByIds } from '../organisations/organisations.service.js';
@@ -214,4 +215,18 @@ export async function mailSamplingReminder(
     }
   }
   return { acoId, to, failed };
+}
+
+/**
+ * A cycle is SCORED: everyone at each participating operator finds "results
+ * are ready" in the app's bell, linking to their dashboard for the cycle. No e-mail.
+ */
+export async function alertResultsReady(cycle: CycleDoc, participants: readonly CycleParticipantDoc[]): Promise<number> {
+  const items: NewInboxItem[] = [];
+  for (const participant of participants) {
+    for (const userId of await listActiveUserIdsInOrg(participant.acoId)) {
+      items.push({ userId, orgId: participant.acoId, kind: 'cycle-scored', title: `Results for ${cycle.name} are ready`, link: `/dashboard?cycleId=${idString(cycle._id)}` });
+    }
+  }
+  return addInboxItems(items);
 }

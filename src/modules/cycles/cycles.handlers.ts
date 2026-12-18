@@ -6,7 +6,7 @@ import { on, type EventMeta } from '../../core/events.js';
 import { logger } from '../../core/logger.js';
 import { registerMarketShareFreezeCheck } from '../organisations/market-share.service.js';
 
-import { mailCyclePublished, mailSamplingClosed } from './cycles.notify.js';
+import { alertResultsReady, mailCyclePublished, mailSamplingClosed } from './cycles.notify.js';
 import { findCycleDoc, isMarketShareFrozen, markSelfAssessmentSubmitted, transition } from './cycles.service.js';
 import { bumpParticipantStats, listParticipantDocs } from './participants.service.js';
 
@@ -66,6 +66,10 @@ export function registerCycleHandlers(): void {
     if (payload.to === 'SAMPLING_CLOSED') {
       const cycle = await findCycleDoc(payload.cycleId);
       if (cycle) await mailSamplingClosed(cycle, await listParticipantDocs(cycle._id, { 'sampling.status': { $ne: 'LOCKED' } }));
+    }
+    if (payload.to === 'SCORED') {
+      const cycle = await findCycleDoc(payload.cycleId);
+      if (cycle) await alertResultsReady(cycle, await listParticipantDocs(cycle._id));
     }
   });
 }

@@ -253,6 +253,8 @@ export async function hasSubmittedAssessment(
 export interface Recipient {
   name: string;
   email: string;
+  /** The user behind the address (null for the organisation's contact), so the alert also reaches the app's bell. */
+  userId: string | null;
 }
 
 /** The operator's active ACO_ADMIN users; the organisation contact when it has none. */
@@ -263,10 +265,10 @@ export async function acoAdminRecipients(acoId: string): Promise<Recipient[]> {
     (memberships.get(idString(userId)) ?? []).some((m) => m.orgId === acoId && m.roleCode === 'ACO_ADMIN' && m.status === 'ACTIVE'),
   );
   const users = await Promise.all(adminIds.map((userId) => findUserById(userId)));
-  const recipients = users.flatMap((user) => (user && user.status !== 'SUSPENDED' ? [{ name: user.name, email: user.email }] : []));
+  const recipients = users.flatMap((user) => (user && user.status !== 'SUSPENDED' ? [{ name: user.name, email: user.email, userId: idString(user._id) }] : []));
   if (recipients.length > 0) return recipients;
   const org = await findOrganisationById(acoId);
-  return org?.contact ? [{ name: org.contact.name, email: org.contact.email }] : [];
+  return org?.contact ? [{ name: org.contact.name, email: org.contact.email, userId: null }] : [];
 }
 
 export async function operatorName(acoId: string): Promise<string> {
