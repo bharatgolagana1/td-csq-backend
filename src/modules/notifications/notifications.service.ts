@@ -106,11 +106,28 @@ function outboxDto(doc: NotificationDoc): NotificationDto {
   return { ...dto, subject: mask(dto.subject), body: mask(dto.body), vars };
 }
 
+/** Example domains (and their subdomains) that have no mailboxes; the demo data uses example.in. */
+const EXAMPLE_DOMAINS = ['example.in', 'example.com', 'example.net', 'example.org'];
+/** Reserved top-level names that never resolve (RFC 2606, RFC 6761). */
+const RESERVED_TLDS = ['test', 'example', 'invalid', 'localhost'];
+
 /**
- * The reason not to e-mail an address: an earlier e-mail to it bounced for
- * good or was marked as spam (as Amazon SES reported). Null when it may be mailed.
+ * True for an address on a reserved or example domain. Sending there can only
+ * bounce, and bounces count against the sender's standing with Amazon SES.
+ */
+export function isExampleAddress(to: string): boolean {
+  const domain = to.slice(to.lastIndexOf('@') + 1).toLowerCase();
+  if (RESERVED_TLDS.includes(domain.slice(domain.lastIndexOf('.') + 1))) return true;
+  return EXAMPLE_DOMAINS.some((name) => domain === name || domain.endsWith(`.${name}`));
+}
+
+/**
+ * The reason not to e-mail an address: it is an example address, or an
+ * earlier e-mail to it bounced for good or was marked as spam (as Amazon SES
+ * reported). Null when it may be mailed.
  */
 async function suppressionOf(to: string): Promise<string | null> {
+  if (isExampleAddress(to)) return 'Not sent: an example address that cannot receive e-mail';
   const earlier = await NotificationModel.findOne({ to, 'delivery.status': { $in: [...SUPPRESSING_DELIVERY] } }, { delivery: 1 })
     .sort({ 'delivery.at': -1 })
     .lean<Pick<NotificationDoc, 'delivery'>>();
@@ -120,8 +137,8 @@ async function suppressionOf(to: string): Promise<string | null> {
 
 /**
  * Delivers a QUEUED row and records SENT or FAILED (SUPPRESSED, without
- * trying, when the address bounced or complained before). Delivery failures
- * never throw.
+ * trying, for an example address or one that bounced or complained before).
+ * Delivery failures never throw.
  */
 async function deliver(doc: NotificationDoc): Promise<NotificationDoc> {
   const { transport, from } = requireConfig();

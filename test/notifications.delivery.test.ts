@@ -11,7 +11,7 @@ import type { CycleDoc } from '../src/modules/cycles/cycles.model.js';
 import { alertResultsReady } from '../src/modules/cycles/cycles.notify.js';
 import { InboxItemModel } from '../src/modules/notifications/inbox.model.js';
 import { NotificationModel } from '../src/modules/notifications/notifications.model.js';
-import { configureNotifications, send } from '../src/modules/notifications/notifications.service.js';
+import { configureNotifications, isExampleAddress, send } from '../src/modules/notifications/notifications.service.js';
 import { createSmtpTransport, sesHeaders, sesMessageId } from '../src/modules/notifications/notifications.transport.js';
 import { configureSesEvents, snsStringToSign } from '../src/modules/notifications/ses-events.js';
 
@@ -82,10 +82,26 @@ describe('Amazon SES over SMTP', () => {
 
   it('keeps the provider message id on the row', async () => {
     emailTransport();
-    const dto = await generic('kept@x.test');
+    const dto = await generic('kept@ops.csq.aero');
     expect(dto.status).toBe('SENT');
     expect((await NotificationModel.findById(dto.id).lean())?.providerMessageId).toBe('ses-message-1');
     expect(dto.delivery).toEqual({ status: null, at: null, detail: null });
+  });
+
+  it('never e-mails an example or reserved address, but still alerts the user in the app', async () => {
+    for (const to of ['priya@mumbaiaircargo.example.in', 'a@example.in', 'b@EXAMPLE.com', 'c@x.test', 'd@host.invalid', 'e@box.localhost']) {
+      expect(isExampleAddress(to), to).toBe(true);
+    }
+    for (const to of ['ops@csq.aero', 'a@gmail.com', 'b@example.info', 'c@myexample.in', 'd@testing.in']) {
+      expect(isExampleAddress(to), to).toBe(false);
+    }
+
+    const deliver = emailTransport();
+    const dto = await generic('Priya@MumbaiAirCargo.example.in', { userId: idString(operator.user._id) });
+    expect(dto).toMatchObject({ status: 'SUPPRESSED', error: 'Not sent: an example address that cannot receive e-mail', sentAt: null });
+    expect(deliver).not.toHaveBeenCalled();
+    expect(await InboxItemModel.countDocuments({ userId: operator.user._id, title: 'Hello' })).toBe(1);
+    await InboxItemModel.deleteMany({ userId: operator.user._id });
   });
 });
 
@@ -114,7 +130,7 @@ describe('POST /notifications/ses-events (SNS)', () => {
 
   it('records delivered, then a complaint; a late delay never hides it; unknown rows and other events are ignored', async () => {
     emailTransport();
-    const dto = await generic('deliver@x.test');
+    const dto = await generic('deliver@ops.csq.aero');
     configure();
     expect((await post(sesEvent('Delivery', dto.id, { delivery: { timestamp: '2026-12-18T10:00:00.000Z' } }))).body.data).toEqual({ outcome: 'recorded' });
     let row = await NotificationModel.findById(dto.id).lean();
@@ -129,29 +145,29 @@ describe('POST /notifications/ses-events (SNS)', () => {
 
   it('a permanent bounce is BOUNCED with its reason, matched by the SES message id when untagged; the address is then not mailed', async () => {
     const deliver = emailTransport(vi.fn(async () => ({ providerMessageId: 'ses-bounce-1' })));
-    const dto = await generic('gone@x.test');
+    const dto = await generic('gone@ops.csq.aero');
     configure();
-    const bounce = { bounce: { bounceType: 'Permanent', bounceSubType: 'NoEmail', bouncedRecipients: [{ emailAddress: 'gone@x.test', diagnosticCode: 'smtp; 550 5.1.1 user unknown' }] } };
+    const bounce = { bounce: { bounceType: 'Permanent', bounceSubType: 'NoEmail', bouncedRecipients: [{ emailAddress: 'gone@ops.csq.aero', diagnosticCode: 'smtp; 550 5.1.1 user unknown' }] } };
     const event = signed({ Type: 'Notification', Message: JSON.stringify({ eventType: 'Bounce', mail: { messageId: 'ses-bounce-1' }, ...bounce }) });
     expect((await post(event)).body.data.outcome).toBe('recorded');
     expect((await NotificationModel.findById(dto.id).lean())?.delivery).toMatchObject({ status: 'BOUNCED', detail: 'Permanent / NoEmail: smtp; 550 5.1.1 user unknown' });
 
     deliver.mockClear();
-    const next = await generic('GONE@x.test');
+    const next = await generic('GONE@ops.csq.aero');
     expect(next).toMatchObject({ status: 'SUPPRESSED', error: 'Not sent: an earlier e-mail to this address bounced' });
     expect(deliver).not.toHaveBeenCalled();
     // A temporary bounce does not stop mail.
-    const soft = await generic('busy@x.test');
+    const soft = await generic('busy@ops.csq.aero');
     const softEvent = signed({ Type: 'Notification', Message: JSON.stringify({ eventType: 'Bounce', mail: { messageId: 'x', tags: { notificationId: [soft.id] } }, bounce: { bounceType: 'Transient' } }) });
     await post(softEvent);
     expect((await NotificationModel.findById(soft.id).lean())?.delivery?.status).toBe('SOFT_BOUNCED');
-    expect((await generic('busy@x.test')).status).toBe('SENT');
+    expect((await generic('busy@ops.csq.aero')).status).toBe('SENT');
   });
 
   it('lists by delivery status on the Notifications page', async () => {
     const res = await reviewer.get('/api/v1/notifications?delivery=BOUNCED');
     expect(res.status).toBe(200);
-    expect((res.body.data as { to: string; delivery: { status: string } }[]).map((row) => [row.to, row.delivery.status])).toEqual([['gone@x.test', 'BOUNCED']]);
+    expect((res.body.data as { to: string; delivery: { status: string } }[]).map((row) => [row.to, row.delivery.status])).toEqual([['gone@ops.csq.aero', 'BOUNCED']]);
     expect((await reviewer.get('/api/v1/notifications?delivery=NONE')).status).toBe(200);
     expectError(await reviewer.get('/api/v1/notifications?delivery=LOST'), 400, 'VALIDATION');
   });
