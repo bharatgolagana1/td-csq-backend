@@ -314,8 +314,8 @@ describe('complete half-open cycle schedules', () => {
   it.each([null, new Date('2026-01-01T00:00:00.000Z')])('CSQ-26Q3 DRAFT never blocks Q4 create, edit or publish, even with stale publishedAt=%j', async (publishedAt) => {
     const q3Input = {
       code: 'CSQ-26Q3', name: 'CSQ 2026 Q3', type: 'DOMESTIC', tz: 'Asia/Kolkata', minSampleSize: 1,
-      sampling: { start: '2026-12-26T00:00', end: '2026-12-27T00:00' },
-      assessment: { start: '2026-12-27T00:00', end: '2026-12-28T00:00' },
+      sampling: { start: '2096-12-26T00:00', end: '2096-12-27T00:00' },
+      assessment: { start: '2096-12-27T00:00', end: '2096-12-28T00:00' },
       participatingAirportIds: [airportId], participatingAcoIds: [acoId],
     };
     const q3 = await admin.post(URL).send(q3Input);
@@ -324,8 +324,8 @@ describe('complete half-open cycle schedules', () => {
     await CycleModel.updateOne({ _id: q3Id }, { $set: { publishedAt } });
     const originalQ3 = await CycleModel.findById(q3Id).lean();
     expect(originalQ3!.status).toBe('DRAFT');
-    expect(originalQ3!.sampling.start.utc.toISOString()).toBe('2026-12-25T18:30:00.000Z');
-    expect(originalQ3!.assessment.end.utc.toISOString()).toBe('2026-12-27T18:30:00.000Z');
+    expect(originalQ3!.sampling.start.utc.toISOString()).toBe('2096-12-25T18:30:00.000Z');
+    expect(originalQ3!.assessment.end.utc.toISOString()).toBe('2096-12-27T18:30:00.000Z');
 
     // Saving Q4 with exactly the same dates must succeed.
     const q4Input = { ...q3Input, code: 'CSQ-26Q4', name: 'CSQ 2026 Q4' };
@@ -334,18 +334,18 @@ describe('complete half-open cycle schedules', () => {
     const q4Id = q4.body.data.id as string;
     // Reproduce the existing Q4's original 28 December start, then move it back.
     expect((await admin.patch(`${URL}/${q4Id}`).send({
-      sampling: { start: '2026-12-28T00:00', end: '2027-01-07T00:00' },
-      assessment: { start: '2027-01-07T00:00', end: '2027-02-06T00:00' },
+      sampling: { start: '2096-12-28T00:00', end: '2097-01-07T00:00' },
+      assessment: { start: '2097-01-07T00:00', end: '2097-02-06T00:00' },
     })).status).toBe(200);
-    const edited = await admin.patch(`${URL}/${q4Id}`).send({ sampling: { start: '2026-12-26T00:00' } });
+    const edited = await admin.patch(`${URL}/${q4Id}`).send({ sampling: { start: '2096-12-26T00:00' } });
     expect(edited.status, JSON.stringify(edited.body)).toBe(200);
-    expect(edited.body.data.sampling.start.utc).toBe('2026-12-25T18:30:00.000Z');
+    expect(edited.body.data.sampling.start.utc).toBe('2096-12-25T18:30:00.000Z');
     expect((await admin.post(`${URL}/${q4Id}/publish`)).status).toBe(200);
 
     // The now-published Q4 genuinely blocks overlaps; Q3 still must not appear.
     const conflict = await admin.post(URL).send({ ...q4Input, code: 'CSQ-26Q4-CONFLICT' });
     const error = expectError(conflict, 409, 'CYCLE_SCHEDULE_OVERLAP');
-    expect(error.details).toEqual({ conflicts: [{ id: q4Id, code: 'CSQ-26Q4', name: 'CSQ 2026 Q4', tz: 'Asia/Kolkata', endsAt: '2027-02-05T18:30:00.000Z' }] });
+    expect(error.details).toEqual({ conflicts: [{ id: q4Id, code: 'CSQ-26Q4', name: 'CSQ 2026 Q4', tz: 'Asia/Kolkata', endsAt: '2097-02-05T18:30:00.000Z' }] });
     const publishQ3 = await admin.post(`${URL}/${q3Id}/publish`);
     expect(expectError(publishQ3, 409, 'CYCLE_SCHEDULE_OVERLAP').details).toEqual(error.details);
     expect(await CycleModel.findById(q3Id).lean()).toEqual(originalQ3);
