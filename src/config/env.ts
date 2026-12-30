@@ -29,6 +29,10 @@ const envSchema = z
 
     SMTP_URL: nonEmpty.regex(/^smtps?:\/\//, 'must be an smtp:// or smtps:// URL').optional(),
     MAIL_FROM: nonEmpty,
+    /** Amazon SES configuration set named on every message (X-SES-CONFIGURATION-SET), so SES reports deliveries, bounces and complaints. */
+    SES_CONFIGURATION_SET: nonEmpty.optional(),
+    /** The SNS topic SES reports to; set, POST /public/ses-events accepts that topic's signed messages. */
+    SES_EVENTS_TOPIC_ARN: nonEmpty.regex(/^arn:aws:sns:[a-z0-9-]+:\d{12}:[\w-]+$/, 'must be an SNS topic ARN').optional(),
 
     DEMO_REVEAL_OTP: boolish.default(false),
     SCHEDULER_ENABLED: boolish.default(true),

@@ -12,6 +12,7 @@ import { requestId, requestIdOf } from './core/request-id.js';
 import { buildApiRouter } from './modules/index.js';
 import { configureNotifications } from './modules/notifications/notifications.service.js';
 import { createTransport } from './modules/notifications/notifications.transport.js';
+import { configureSesEvents } from './modules/notifications/ses-events.js';
 import { DEFAULT_SETTINGS } from './modules/settings/settings.service.js';
 
 export interface AppOptions {
@@ -28,6 +29,7 @@ export function createApp({ env, verifyToken }: AppOptions): Express {
     webUrl: env.PUBLIC_WEB_URL,
     brandName: DEFAULT_SETTINGS.branding.orgName,
   });
+  configureSesEvents({ topicArn: env.SES_EVENTS_TOPIC_ARN ?? null });
   const links = createLinkSessions(env.LINK_SESSION_SECRET);
 
   const app = express();
@@ -53,6 +55,8 @@ export function createApp({ env, verifyToken }: AppOptions): Express {
   );
   app.use(helmet());
   app.use(cors({ origin: env.CORS_ORIGINS, credentials: true, exposedHeaders: ['x-request-id'] }));
+  // SNS posts its JSON as text/plain: that route reads the raw text, to check AWS's signature.
+  app.use('/api/v1/notifications/ses-events', express.text({ type: () => true, limit: '256kb' }));
   app.use(express.json({ limit: '2mb' }));
 
   app.use('/api/v1', buildApiRouter({ verifyToken, links }));

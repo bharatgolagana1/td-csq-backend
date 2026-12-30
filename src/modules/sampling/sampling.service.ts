@@ -370,7 +370,7 @@ export async function lock(ctx: RequestContext, cycleId: string, requestedAcoId?
         required: evaluation.required,
         lockedBy: ctx.user.name,
       },
-      refs: { cycleId: cycle.id, acoId },
+      refs: { cycleId: cycle.id, acoId, userId: recipient.userId },
     });
   }
   return buildState(await loadSamplingContext(ctx, cycle.id, acoId));
@@ -411,7 +411,7 @@ export async function unlock(ctx: RequestContext, cycleId: string, acoId: string
       template: 'sample-unlocked',
       to: recipient.email,
       vars: { name: recipient.name, orgName, cycleName: cycle.name, cycleCode: cycle.code, reason, unlockedBy: ctx.user.name },
-      refs: { cycleId: cycle.id, acoId },
+      refs: { cycleId: cycle.id, acoId, userId: recipient.userId },
     });
   }
   return buildState(await loadSamplingContext(ctx, cycle.id, acoId));
